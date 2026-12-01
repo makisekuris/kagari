@@ -5,7 +5,14 @@ import (
 	"errors"
 )
 
+type PlannedFileStatus struct {
+	Name             string `json:"name"`
+	Status           string `json:"status"`
+	ReceiptMessageID string `json:"receipt_message_id,omitempty"`
+}
+
 type TurnInput struct {
+	PlannedFiles      []PlannedFileStatus                 `json:"planned_files,omitempty"`
 	OnInterimReply    func(context.Context, string) error `json:"-"`
 	RepliedMessage    *Message                            `json:"replied_message,omitempty"`
 	PendingInputs     []Event                             `json:"pending_inputs,omitempty"`

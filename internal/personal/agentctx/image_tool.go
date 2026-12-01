@@ -30,6 +30,8 @@ const imageAnalysisInstruction = `Answer the question using the attached image. 
 var (
 	errImageTooLarge    = errors.New("image exceeds the file size limit")
 	errUnsupportedImage = errors.New("image format is unsupported")
+	errImageIncomplete  = errors.New("image analysis did not complete")
+	errImageNoText      = errors.New("the vision model returned no textual observation")
 )
 
 type imageAnalysisArgs struct {
@@ -67,23 +69,12 @@ func ImageAnalysisTool(files channel.Files, vision model.AgenticModel, allowed m
 			return imageAnalysisReply{Error: "a question is required"}, nil
 		}
 
-		data, mimeType, err := readImageAttachment(ctx, files, args.ID)
-		if err != nil {
-			return imageAnalysisFailure(ctx, err), nil
-		}
-		output, err := generateImageResponse(ctx, vision, data, mimeType, imageAnalysisInstruction, "Question: "+args.Question)
+		observation, err := AnalyzeImage(ctx, files, vision, args.ID, args.Question)
 		if err != nil {
 			logging.FromContext(ctx).Warn("image.analysis.failed", logging.ErrorFields(err)...)
 			return imageAnalysisFailure(ctx, err), nil
 		}
-		observation, complete := completedAssistantText(output)
-		if !complete {
-			return imageAnalysisReply{Error: "image analysis did not complete"}, nil
-		}
 		observation = strings.TrimSpace(observation)
-		if observation == "" {
-			return imageAnalysisReply{Error: "the vision model returned no textual observation"}, nil
-		}
 		reply := imageAnalysisReply{Observation: observation}
 		if _, err := textpage.EncodeBounded(&reply, textpage.MaxBytes(ctx), func() bool {
 			runes := utf8.RuneCountInString(reply.Observation)
@@ -100,7 +91,47 @@ func ImageAnalysisTool(files channel.Files, vision model.AgenticModel, allowed m
 	})
 }
 
-func generateImageResponse(ctx context.Context, vision model.AgenticModel, data []byte, mimeType, instruction, prompt string) (*schema.AgenticMessage, error) {
+// AnalyzeImage returns the full completed observation for one explicitly
+// selected image. Callers that expose a bounded tool response can apply their
+// response limit after preserving this full text for internal handoff.
+func AnalyzeImage(ctx context.Context, files channel.Files, vision model.AgenticModel, id, question string) (string, error) {
+	return ObserveImage(ctx, files, vision, id, imageAnalysisInstruction, "Question: "+question)
+}
+
+// ObserveImage sends one selected image with caller-supplied, invocation-local
+// instructions and returns the full completed textual observation.
+func ObserveImage(ctx context.Context, files channel.Files, vision model.AgenticModel, id, instruction, prompt string, options ...model.Option) (string, error) {
+	if files == nil {
+		return "", errors.New("image analysis requires attachment storage")
+	}
+	if vision == nil {
+		return "", errors.New("image analysis requires a vision model")
+	}
+	if strings.TrimSpace(id) == "" {
+		return "", personal.ErrAttachmentUnavailable
+	}
+	if strings.TrimSpace(prompt) == "" {
+		return "", errors.New("an image question is required")
+	}
+	data, mimeType, err := readImageAttachment(ctx, files, id)
+	if err != nil {
+		return "", err
+	}
+	output, err := generateImageResponse(ctx, vision, data, mimeType, instruction, prompt, options...)
+	if err != nil {
+		return "", err
+	}
+	observation, complete := completedAssistantText(output)
+	if !complete {
+		return "", errImageIncomplete
+	}
+	if strings.TrimSpace(observation) == "" {
+		return "", errImageNoText
+	}
+	return observation, nil
+}
+
+func generateImageResponse(ctx context.Context, vision model.AgenticModel, data []byte, mimeType, instruction, prompt string, options ...model.Option) (*schema.AgenticMessage, error) {
 	image := &schema.UserInputImage{
 		Base64Data: base64.StdEncoding.EncodeToString(data),
 		MIMEType:   mimeType,
@@ -117,7 +148,7 @@ func generateImageResponse(ctx context.Context, vision model.AgenticModel, data 
 		},
 	}
 	// Parent callbacks can record complete model inputs, including image bytes.
-	return vision.Generate(callbacks.InitCallbacks(ctx, nil), input)
+	return vision.Generate(callbacks.InitCallbacks(ctx, nil), input, options...)
 }
 
 func readImageAttachment(ctx context.Context, files channel.Files, id string) ([]byte, string, error) {
@@ -181,6 +212,12 @@ func imageAnalysisFailure(ctx context.Context, err error) imageAnalysisReply {
 	}
 	if errors.Is(err, personal.ErrAttachmentUnavailable) {
 		return imageAnalysisReply{Error: "image is deleted, stale, or unavailable"}
+	}
+	if errors.Is(err, errImageIncomplete) {
+		return imageAnalysisReply{Error: errImageIncomplete.Error()}
+	}
+	if errors.Is(err, errImageNoText) {
+		return imageAnalysisReply{Error: errImageNoText.Error()}
 	}
 	return imageAnalysisReply{Error: "image analysis is unavailable"}
 }

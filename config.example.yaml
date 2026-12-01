@@ -4,6 +4,7 @@ model:
   # apiType: chat_completions
   name: "" # Model ID provided by your endpoint.
   context_window: 0 # Required: set the endpoint's total input + output token capacity.
+  max_concurrent_requests: 4 # Requests sharing this endpoint use the smallest configured limit.
   # Use KAGARI_MODEL_API_KEY for the credential.
   timeout: 60s
   max_output_tokens: 5000
@@ -15,8 +16,23 @@ model:
 #   # apiType: chat_completions
 #   name: "" # Model ID provided by your endpoint.
 #   # Use KAGARI_MULTIMODAL_MODEL_API_KEY for the credential.
+#   max_concurrent_requests: 4 # If both models share a URL, the smaller limit applies.
 #   timeout: 60s
 #   max_output_tokens: 5000
+
+# Optional named subagent roles. Enabling sandbox adds a sandbox role bound to sandbox.image.
+# Built-in general and vision roles use their configured model clients;
+# configured entries add roles or replace a built-in role with the same name.
+# model must reference model or multimodal_model. Vision roles require multimodal_model at execution time.
+# General roles can enable only these read-only tools: read_material, read_attachment.
+# subagents:
+#   roles:
+#     - name: citation_checker
+#       executor: general
+#       model: model
+#       tools: [read_material, read_attachment]
+#       instruction: Check each claim against the explicitly assigned source material.
+#       output: Return findings with source IDs, page offsets, and any unresolved gaps.
 
 storage:
   path: data/kagari-context.db
@@ -64,3 +80,18 @@ agent:
   max_iterations: 10
   timeout: 3m
   streaming: false # Enables SSE for task stages with the selected API. Per-chunk logs are disabled.
+
+# Optional command execution. Omit this section to use text tools and attachments without BoxLite.
+# Setup and image preparation: docs/V2-SANDBOX-SPEC.md.
+sandbox:
+  enabled: false
+  binary: boxlite
+  image: ""       # OCI repository@sha256:... prepared for this host.
+  fact_root: ""   # Existing, dedicated owner directory. Empty enables attachment-only use.
+  cpus: 1
+  memory_mib: 512
+  disk_gb: 1
+  max_processes: 64
+  output_bytes: 8192  # Per stream, before the model tool's response budget.
+  command_timeout: 45s
+  cleanup_timeout: 20s

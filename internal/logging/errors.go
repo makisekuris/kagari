@@ -12,6 +12,7 @@ import (
 	chatopenai "github.com/meguminnnnnnnnn/go-openai"
 	"github.com/openai/openai-go/v3"
 	"go.uber.org/zap"
+	"kagari/internal/inputbudget"
 )
 
 type errorInfo struct {
@@ -46,6 +47,10 @@ func ErrorReason(err error) string {
 }
 
 func describeError(err error) errorInfo {
+	var budget *inputbudget.ContextLimitError
+	if errors.As(err, &budget) {
+		return errorInfo{reason: budget.Error(), kind: string(budget.Kind)}
+	}
 	var apiErr *openai.Error
 	if errors.As(err, &apiErr) {
 		return modelAPIError(apiErr.Type, apiErr.Code, apiErr.StatusCode)

@@ -12,6 +12,7 @@ import (
 
 	"kagari/internal/channel"
 	"kagari/internal/personal"
+	"kagari/internal/personal/subagent"
 )
 
 const maxTitleChars = 200
@@ -56,6 +57,14 @@ func scanRun(row scanner) (*personal.Run, error) {
 }
 
 func validateTaskInput(title string, input personal.TaskInput) error {
+	if input.FactScope != nil {
+		if input.FactRootID == "" {
+			return errors.New("fact scope requires a bound directory identity")
+		}
+		if err := input.FactScope.Validate(); err != nil {
+			return fmt.Errorf("invalid fact directory scope: %w", err)
+		}
+	}
 	if strings.TrimSpace(title) == "" || strings.TrimSpace(input.Goal) == "" {
 		return errors.New("personal: task title and goal are required")
 	}
@@ -63,9 +72,102 @@ func validateTaskInput(title string, input personal.TaskInput) error {
 		utf8.RuneCountInString(input.Step) > personal.MaxTaskChars || utf8.RuneCountInString(input.Previous) > personal.MaxTaskChars {
 		return errors.New("personal: task input exceeds its size limit")
 	}
+	if len(input.Jobs) > 0 {
+		if err := subagent.ValidateJobs(input.Jobs); err != nil {
+			return err
+		}
+		keys := make(map[string]bool, len(input.Jobs))
+		for _, j := range input.Jobs {
+			keys[j.Key] = true
+		}
+		for _, job := range input.Jobs {
+			if job.Replaces != nil {
+				return fmt.Errorf("personal: first batch job %q cannot replace a job from an earlier batch", job.Key)
+			}
+			if job.Frozen == nil || job.Frozen.Name != job.Definition {
+				return fmt.Errorf("personal: job %q needs its selected definition", job.Key)
+			}
+			for _, in := range job.Inputs {
+				if in.Kind == subagent.InputResult && !keys[in.ID] {
+					return fmt.Errorf("personal: first batch job %q refers to unknown result %q", job.Key, in.ID)
+				}
+				if in.Kind != subagent.InputAttachment {
+					continue
+				}
+				found := false
+				for _, file := range input.Attachments {
+					if file.ID == in.ID {
+						found = true
+						break
+					}
+				}
+				if !found {
+					return fmt.Errorf("personal: job %q selects an attachment outside the task", job.Key)
+				}
+			}
+		}
+	}
+	if input.FileDelivery != nil {
+		if len(input.Jobs) == 0 {
+			return errors.New("personal: file delivery plan requires first-batch jobs")
+		}
+		if err := validateFileDelivery(input.FileDelivery, input.Jobs); err != nil {
+			return err
+		}
+	}
 	for _, attachment := range input.Attachments {
 		if attachment.ID == "" || attachment.Size < 0 || attachment.Size > channel.MaxFileBytes {
 			return errors.New("personal: task attachments must have a valid local ID and size")
+		}
+	}
+	return nil
+}
+
+func validateFileDelivery(plan *personal.FileDeliveryPlan, jobs []subagent.Job) error {
+	if err := plan.Validate(); err != nil {
+		return err
+	}
+	byKey := make(map[string]subagent.Job, len(jobs))
+	for _, job := range jobs {
+		byKey[job.Key] = job
+	}
+	artifactProducer := func(file personal.FileOutput) (subagent.Job, error) {
+		job, ok := byKey[file.Job]
+		if !ok {
+			return subagent.Job{}, fmt.Errorf("personal: file %q refers to unknown first-batch job %q", file.Name, file.Job)
+		}
+		if job.Frozen == nil || job.Frozen.Executor != "sandbox" || strings.TrimSpace(job.Frozen.Image) == "" {
+			return subagent.Job{}, fmt.Errorf("personal: file producer %q must use a sandbox job", file.Job)
+		}
+		return job, nil
+	}
+	for _, file := range plan.Files {
+		if _, err := artifactProducer(file); err != nil {
+			return err
+		}
+	}
+	if plan.SharedInput == nil {
+		return nil
+	}
+	if _, err := artifactProducer(*plan.SharedInput); err != nil {
+		return fmt.Errorf("personal: shared input: %w", err)
+	}
+	for _, file := range plan.Files {
+		if file.Job == plan.SharedInput.Job {
+			return fmt.Errorf("personal: shared-input producer %q cannot also produce a listed delivery file", file.Job)
+		}
+		job := byKey[file.Job]
+		consumesSharedInput := false
+		for _, in := range job.Inputs {
+			if in.Kind == subagent.InputAttachment {
+				return fmt.Errorf("personal: delivery job %q cannot directly read an original attachment when a shared input is planned", job.Key)
+			}
+			if in.Kind == subagent.InputArtifact && in.ID == plan.SharedInput.Job && in.Name == plan.SharedInput.Name {
+				consumesSharedInput = true
+			}
+		}
+		if !consumesSharedInput {
+			return fmt.Errorf("personal: delivery job %q must directly consume shared artifact %q from job %q", job.Key, plan.SharedInput.Name, plan.SharedInput.Job)
 		}
 	}
 	return nil
@@ -209,6 +311,14 @@ type requestPayload struct {
 }
 
 func encodeRequest(payload requestPayload) (string, error) {
+	// Idempotency follows the caller's request. A replay after a configuration
+	// change returns the original Run and its original bindings.
+	if len(payload.Input.Jobs) > 0 {
+		payload.Input.Jobs = append([]subagent.Job(nil), payload.Input.Jobs...)
+		for i := range payload.Input.Jobs {
+			payload.Input.Jobs[i].Frozen = nil
+		}
+	}
 	raw, err := json.Marshal(payload)
 	return string(raw), err
 }

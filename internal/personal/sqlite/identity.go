@@ -26,3 +26,16 @@ func (s *Store) Identity(ctx context.Context) (string, error) {
 	}
 	return id, err
 }
+
+// Once a store has processed sandbox tasks, later callbacks and continuations
+// can quote their output even after the sandbox has been disabled.
+func (s *Store) EnableMetadataTrace(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO personal_meta(key,value) VALUES('metadata_trace','1')`)
+	return err
+}
+
+func (s *Store) MetadataTrace(ctx context.Context) (bool, error) {
+	var enabled bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM personal_meta WHERE key='metadata_trace')`).Scan(&enabled)
+	return enabled, err
+}

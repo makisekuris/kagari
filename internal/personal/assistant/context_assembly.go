@@ -85,6 +85,22 @@ func assembleTurn(ctx context.Context, input personal.TurnInput, instruction str
 	if input.CurrentRun != nil {
 		run := *input.CurrentRun
 		run.ContextManifest = ""
+		// Child inputs and role snapshots are available via read_run. Protect the
+		// owner’s actual requirements without charging the callback for all job bodies.
+		if run.Kind == personal.RunTask && run.Input != "" {
+			if frozen, decodeErr := personal.DecodeTaskInput(run.Input); decodeErr == nil && len(frozen.Jobs) > 0 {
+				frozen.Jobs = nil
+				view := struct {
+					personal.TaskInput
+					ReadJobs string `json:"read_jobs"`
+				}{frozen, fmt.Sprintf("read_run run_id=%d section=input", run.ID)}
+				raw, encodeErr := json.Marshal(view)
+				if encodeErr != nil {
+					return personal.TurnInput{}, encodeErr
+				}
+				run.Input = string(raw)
+			}
+		}
 		run.Result = ""
 		assembled.CurrentRun = &run
 		if input.CurrentRun.Result != "" {
@@ -112,7 +128,7 @@ func assembleTurn(ctx context.Context, input personal.TurnInput, instruction str
 		selected = append(selected, assemblyTraceItem{Kind: "current_task", ID: strconv.FormatInt(task.ID, 10), Bytes: len(raw)})
 	}
 	if input.CurrentRun != nil {
-		selected = append(selected, assemblyTraceItem{Kind: "current_run_input", ID: strconv.FormatInt(input.CurrentRun.ID, 10), Bytes: len(input.CurrentRun.Input)})
+		selected = append(selected, assemblyTraceItem{Kind: "current_run_input", ID: strconv.FormatInt(input.CurrentRun.ID, 10), Bytes: len(assembled.CurrentRun.Input)})
 		selected = append(selected, assemblyTraceItem{Kind: "current_run_revision", ID: strconv.FormatInt(input.CurrentRun.ID, 10), Bytes: len(strconv.FormatInt(input.CurrentRun.Revision, 10))})
 		if runParts != nil {
 			selected = append(selected, assemblyTraceItem{Kind: "current_run_result_entry", ID: strconv.FormatInt(input.CurrentRun.ID, 10), Bytes: len(assembled.CurrentRun.Result)})
@@ -216,7 +232,7 @@ func assembleTurn(ctx context.Context, input personal.TurnInput, instruction str
 		refs := *runParts
 		refs.Summary = ""
 		resultCard := personal.RunResultCard{ReadRun: runParts.ReadRun}
-		if len(refs.Sources)+len(refs.MaterialEvidenceIDs)+len(refs.Files)+len(refs.AttachmentIDs) > 0 {
+		if len(refs.Jobs)+len(refs.Sources)+len(refs.MaterialEvidenceIDs)+len(refs.Files)+len(refs.AttachmentIDs) > 0 {
 			run := *assembled.CurrentRun
 			run.Result, err = encodeRunResultCard(refs)
 			if err != nil {

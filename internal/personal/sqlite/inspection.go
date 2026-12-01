@@ -11,7 +11,9 @@ import (
 
 	"kagari/internal/channel"
 	"kagari/internal/domain"
+	"kagari/internal/factdir"
 	"kagari/internal/personal"
+	"kagari/internal/personal/sandboxartifact"
 )
 
 // OpenExisting is deliberately separate from NewStore: diagnostic commands may
@@ -30,6 +32,8 @@ type EventRecord struct {
 }
 
 type RunExport struct {
+	Handoffs    []sandboxartifact.Handoff `json:"sandbox_handoffs,omitempty"`
+	FactChanges []factdir.Result          `json:"fact_changes,omitempty"`
 	personal.Run
 	Sources []domain.Source `json:"expanded_sources,omitempty"`
 }
@@ -42,6 +46,16 @@ func (s *Store) ExportRuns(ctx context.Context, taskID int64, limit int) ([]RunE
 	out := make([]RunExport, 0, len(runs))
 	for _, run := range runs {
 		export := RunExport{Run: run}
+		if run.Kind == personal.RunTask {
+			export.Handoffs, err = s.SandboxHandoffs(ctx, run.ID)
+			if err != nil {
+				return nil, err
+			}
+			export.FactChanges, err = factdir.ResultsForRun(ctx, s.db.DB, factdir.Run{TaskID: run.TaskID, RunID: run.ID, Revision: run.Revision})
+			if err != nil {
+				return nil, err
+			}
+		}
 		if run.Result != "" {
 			var result personal.StageResult
 			if err = json.Unmarshal([]byte(run.Result), &result); err != nil {

@@ -14,11 +14,29 @@ import (
 )
 
 func (s *Store) ClaimDelivery(ctx context.Context) (*personal.Outgoing, error) {
+	var attachmentDir string
+	importNeeded, err := fileDeliveryImportNeeded(ctx, s.db)
+	if err != nil {
+		return nil, err
+	}
+	if importNeeded {
+		attachmentDir, err = s.prepareAttachmentDir(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
+	var staged *stagedAttachment
+	committed := false
+	defer func() {
+		if staged != nil && !committed {
+			cleanupStagedAttachment(*staged)
+		}
+	}()
 	if err := suppressStaleWaitRepliesTx(ctx, tx); err != nil {
 		return nil, err
 	}
@@ -27,6 +45,12 @@ func (s *Store) ClaimDelivery(ctx context.Context) (*personal.Outgoing, error) {
 	}
 	if err := refreshPendingDeliveryValidityTx(ctx, tx); err != nil {
 		return nil, err
+	}
+	if attachmentDir != "" {
+		staged, err = s.materializeNextFileDeliveryTx(ctx, tx, attachmentDir)
+		if err != nil {
+			return nil, err
+		}
 	}
 	now := time.Now().UTC()
 	var id int64
@@ -52,6 +76,7 @@ func (s *Store) ClaimDelivery(ctx context.Context) (*personal.Outgoing, error) {
 		if err := tx.Commit(); err != nil {
 			return nil, err
 		}
+		committed = true
 		return nil, nil
 	}
 	if err != nil {
@@ -82,6 +107,7 @@ func (s *Store) ClaimDelivery(ctx context.Context) (*personal.Outgoing, error) {
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	committed = true
 	return &out, nil
 }
 
@@ -170,9 +196,15 @@ func (s *Store) UpdateDelivery(ctx context.Context, id int64, status string, rec
 			return err
 		}
 	}
-	return commitStoreOutcome(ctx, tx, "delivery.update", "saved", deliveryOutcomePayload{
+	if err := s.markFileDeliveryOutboxTx(ctx, tx, id, actualStatus, detail); err != nil {
+		return err
+	}
+	if err := commitStoreOutcome(ctx, tx, "delivery.update", "saved", deliveryOutcomePayload{
 		Status: actualStatus, Receipt: receipt, Detail: detail, NextAttemptAt: nextAttemptAt,
-	}, zap.Int64("delivery_id", id), zap.Int64("event_id", eventID), zap.Int64("task_id", taskID.Int64), zap.String("status", actualStatus))
+	}, zap.Int64("delivery_id", id), zap.Int64("event_id", eventID), zap.Int64("task_id", taskID.Int64), zap.String("status", actualStatus)); err != nil {
+		return err
+	}
+	return nil
 }
 
 func refreshPendingDeliveryValidityTx(ctx context.Context, tx *sql.Tx) error {

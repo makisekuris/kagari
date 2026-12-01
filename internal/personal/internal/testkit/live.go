@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -58,6 +59,7 @@ func LiveEngine(t *testing.T) *agent.Engine {
 type livePersonalTransport struct {
 	next          http.RoundTripper
 	t             *testing.T
+	mu            sync.Mutex
 	printedSchema bool
 }
 
@@ -90,6 +92,7 @@ func (transport *livePersonalTransport) RoundTrip(request *http.Request) (*http.
 			err = json.NewDecoder(io.LimitReader(body, 1<<20)).Decode(&metadata)
 			_ = body.Close()
 			if err == nil {
+				transport.mu.Lock()
 				names := make([]string, 0, len(metadata.Tools))
 				for _, tool := range metadata.Tools {
 					names = append(names, tool.Name)
@@ -109,6 +112,7 @@ func (transport *livePersonalTransport) RoundTrip(request *http.Request) (*http.
 					transport.t.Logf("request tool names=%v", names)
 					transport.printedSchema = true
 				}
+				transport.mu.Unlock()
 				strict := metadata.Text.Format.Strict != nil && *metadata.Text.Format.Strict || metadata.ResponseFormat.JSONSchema.Strict
 				transport.t.Logf("real HTTP request tools=%d tool_choice=%s text.format.type=%s response_format.type=%s schema_strict=%t", len(names), metadata.ToolChoice, metadata.Text.Format.Type, metadata.ResponseFormat.Type, strict)
 			}

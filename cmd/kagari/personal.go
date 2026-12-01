@@ -60,6 +60,10 @@ func runPersonal(ctx context.Context, cfg config.Config, read func(context.Conte
 	if err != nil {
 		return err
 	}
+	previouslyEnabled, err := s.MetadataTrace(ctx)
+	if err != nil {
+		return err
+	}
 	directory := cfg.Logging.Directory
 	if directory == "" {
 		directory = logging.DefaultDirectory(cfg.Storage.Path)
@@ -72,7 +76,7 @@ func runPersonal(ctx context.Context, cfg config.Config, read func(context.Conte
 		Directory: directory, StoreID: storeID, Console: os.Stderr, Level: level.Level(),
 		RotateBytes: cfg.Logging.RotateMiB << 20, MaxBytes: cfg.Logging.MaxTotalMiB << 20,
 		MaxAge:  time.Duration(cfg.Logging.RetentionDays) * 24 * time.Hour,
-		Secrets: configuredSecrets(cfg),
+		Secrets: configuredSecrets(cfg), MetadataOnly: previouslyEnabled || cfg.Sandbox.Enabled,
 	})
 	if err != nil {
 		return fmt.Errorf("initialize service logs: %w", err)
@@ -100,7 +104,23 @@ func runPersonal(ctx context.Context, cfg config.Config, read func(context.Conte
 			return browser.Open(ctx, cfg)
 		}
 	}
-	main := &assistant.MainAgent{Store: s, Log: log, Model: engine.Model, MultimodalModel: engine.MultimodalModel,
+	var options execution.SandboxOptions
+	if cfg.Sandbox.Enabled {
+		var closeSandbox func() error
+		options, closeSandbox, err = openTaskSandbox(ctx, cfg, s, storeID, directory)
+		if err != nil {
+			return fmt.Errorf("initialize task sandbox: %w", err)
+		}
+		defer func() { runErr = errors.Join(runErr, closeSandbox()) }()
+		if err := s.EnableMetadataTrace(ctx); err != nil {
+			return err
+		}
+	}
+	delegated, err := execution.NewDelegations(cfg, engine.Model, engine.MultimodalModel, s, options)
+	if err != nil {
+		return err
+	}
+	main := &assistant.MainAgent{Delegations: &assistant.Delegations{Definitions: delegated.Manager.Definitions(), Store: s}, Store: s, Log: log, Model: engine.Model, MultimodalModel: engine.MultimodalModel,
 		Persona: role.Prompt(), Profile: engine.Profile, Timezone: cfg.Personal.Timezone, MaxIterations: cfg.Agent.MaxIterations, Timeout: cfg.Agent.Timeout}
 	var runArchive func(context.Context) error
 	if cfg.Archive.Enabled {
@@ -136,8 +156,12 @@ func runPersonal(ctx context.Context, cfg config.Config, read func(context.Conte
 	}
 	workspaceDirectory := filepath.Join(cfg.Storage.Path+".workspaces", storeID)
 	main.WorkspaceDirectory = workspaceDirectory
+	main.SandboxEnabled = cfg.Sandbox.Enabled
+	if options.Facts != nil {
+		main.FactRootID = options.Facts.Identity()
+	}
 	runtime := &service.Runtime{
-		Store: s, Think: main.Think, Execute: execution.TaskExecutor(engine, s, workspaceDirectory), ReviewMemory: main.ReviewMemory, PresentReply: main.PresentReply,
+		Store: s, Think: main.Think, Execute: delegated.TaskExecutor(engine, workspaceDirectory), ReviewMemory: main.ReviewMemory, PresentReply: main.PresentReply,
 		Timezone: cfg.Personal.Timezone, TaskConcurrency: cfg.Personal.TaskConcurrency, Poll: client.Poll, Archive: runArchive, Log: log,
 		Prepare: channel.PrepareText, Send: client.Send, Ready: client.Ready,
 	}

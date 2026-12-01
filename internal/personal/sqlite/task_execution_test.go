@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"encoding/json"
+	"kagari/internal/factdir"
 	"strings"
 	"testing"
 
@@ -24,5 +25,12 @@ func TestStageCheckpointBoundsFilesWithoutChangingPaths(t *testing.T) {
 	}
 	if checkpoint.RunID != 7 || len(checkpoint.Files) != 1 || checkpoint.Files[0] != want {
 		t.Fatalf("checkpoint files were altered or not pruned: %+v", checkpoint)
+	}
+}
+
+func TestStageCheckpointKeepsLargeFactReceiptInRunOnly(t *testing.T) {
+	raw := stageCheckpoint(7, personal.StageResult{Summary: "index saved", FactChanges: []factdir.Result{{Applied: []string{strings.Repeat("a", personal.MaxTaskChars)}}}})
+	if !strings.Contains(raw, "index saved") || strings.Contains(raw, "fact_changes") || len(raw) > personal.MaxTaskChars {
+		t.Fatalf("invalid fact checkpoint (%d bytes)", len(raw))
 	}
 }

@@ -9,18 +9,26 @@ import (
 	"kagari/internal/channel"
 	"kagari/internal/domain"
 	"kagari/internal/personal/internal/textclip"
+	"kagari/internal/personal/subagent"
 )
 
 const maxTaskRunes = 2_000
 const resultOmissionHint = "[Some result details were omitted; use read_run with this run ID and section=result for the full result.]"
 
+type DelegationResultCard struct {
+	Key    string                `json:"key"`
+	State  subagent.JobState     `json:"state"`
+	Review subagent.ReviewAction `json:"review,omitempty"`
+}
+
 type RunResultCard struct {
-	Summary             string             `json:"summary,omitempty"`
-	Sources             []domain.SourceRef `json:"sources,omitempty"`
-	MaterialEvidenceIDs []string           `json:"material_evidence_ids,omitempty"`
-	Files               []string           `json:"files,omitempty"`
-	AttachmentIDs       []string           `json:"attachment_ids,omitempty"`
-	ReadRun             string             `json:"read_run"`
+	Jobs                []DelegationResultCard `json:"jobs,omitempty"`
+	Summary             string                 `json:"summary,omitempty"`
+	Sources             []domain.SourceRef     `json:"sources,omitempty"`
+	MaterialEvidenceIDs []string               `json:"material_evidence_ids,omitempty"`
+	Files               []string               `json:"files,omitempty"`
+	AttachmentIDs       []string               `json:"attachment_ids,omitempty"`
+	ReadRun             string                 `json:"read_run"`
 }
 
 func SummarizeRunResult(run Run) RunResultCard {
@@ -34,6 +42,17 @@ func SummarizeRunResult(run Run) RunResultCard {
 	var result StageResult
 	if json.Unmarshal([]byte(run.Result), &result) == nil && strings.HasPrefix(strings.TrimSpace(run.Result), "{") {
 		card.Summary = result.Summary
+		if result.Delegations != nil {
+			for _, batch := range result.Delegations.Batches {
+				for _, job := range batch.Jobs {
+					item := DelegationResultCard{Key: job.Job.Key, State: job.State}
+					if job.Review != nil {
+						item.Review = job.Review.Decision.Action
+					}
+					card.Jobs = append(card.Jobs, item)
+				}
+			}
+		}
 		card.Sources = append([]domain.SourceRef(nil), result.Sources...)
 		for _, progress := range result.Progress {
 			for _, evidence := range progress.Evidence {
@@ -88,7 +107,9 @@ func boundedTaskResult(raw string) string {
 	}
 
 	hint := ""
-	if len(result.Progress) > 0 || len(result.AppliedInputIDs) > 0 {
+	if len(result.FactChanges) > 0 || result.Delegations != nil || len(result.Progress) > 0 || len(result.AppliedInputIDs) > 0 {
+		result.Delegations = nil
+		result.FactChanges = nil
 		result.Progress = nil
 		result.AppliedInputIDs = nil
 		hint = resultOmissionHint

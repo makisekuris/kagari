@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -290,5 +291,57 @@ func TestTraceSelectsTaskBeforeSharedSourceEvent(t *testing.T) {
 				t.Error("trace omitted polling or recovery evidence")
 			}
 		})
+	}
+}
+
+func TestSandboxTraceRemainsMetadataOnlyAfterDisable(t *testing.T) {
+	ctx := context.Background()
+	var cfg config.Config
+	cfg.Storage.Path = filepath.Join(t.TempDir(), "sandbox.db")
+	const secret = "UNIQUE-BOX-STDOUT-XX"
+	store, err := sqlite.NewStore(cfg.Storage.Path, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := store.EnsureIdentity(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnableMetadataTrace(ctx); err != nil {
+		t.Fatal(err)
+	}
+	event, err := acceptTestInput(ctx, store, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+	dir := logging.DefaultDirectory(cfg.Storage.Path)
+	logs, err := logging.Open(logging.Options{Directory: dir, StoreID: id, Console: io.Discard, MetadataOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger := logs.Logger.With(zap.Int64("event_id", event))
+	for _, name := range []string{"tool.started", "model.finished", "sandbox.command"} {
+		logger.Info(name, zap.Any("payload", map[string]any{"content": secret}), zap.String("arguments", secret), zap.Error(errors.New(secret)), zap.Int("exit_code", 7))
+	}
+	if err := logs.Close(); err != nil {
+		t.Fatal(err)
+	}
+	files, err := logging.ListFiles(dir)
+	if err != nil || len(files) == 0 {
+		t.Fatalf("log files: %v %v", files, err)
+	}
+	for _, f := range files {
+		data, err := os.ReadFile(f)
+		if err != nil || bytes.Contains(data, []byte(secret)) {
+			t.Fatalf("raw trace leaked data or failed to read: %v", err)
+		}
+	}
+	var out bytes.Buffer
+	if err := inspectTrace(ctx, cfg, []string{"-full", "-event", strconv.FormatInt(event, 10)}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), secret) || !strings.Contains(out.String(), `"exit_code":7`) {
+		t.Fatalf("incorrect full trace: %s", &out)
 	}
 }

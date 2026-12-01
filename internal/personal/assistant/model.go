@@ -18,6 +18,7 @@ import (
 	"kagari/internal/channel"
 	"kagari/internal/documentarchive"
 	"kagari/internal/logging"
+	"kagari/internal/modelprovider"
 	"kagari/internal/personal"
 	"kagari/internal/personal/agentctx"
 	"kagari/internal/textpage"
@@ -31,6 +32,9 @@ const (
 
 // MainAgent handles the owner's conversation and manages tasks, schedules and memory.
 type MainAgent struct {
+	SandboxEnabled     bool
+	FactRootID         string
+	Delegations        *Delegations
 	WorkspaceDirectory string
 	Timezone           string
 	Store              Repository
@@ -65,10 +69,13 @@ func (a *MainAgent) Think(ctx context.Context, input personal.TurnInput) (person
 	if a.Timeout <= 0 {
 		return personal.TurnOutput{}, errors.New("personal agent timeout must be positive")
 	}
+	if input.Event.Kind == personal.EventUser {
+		ctx = modelprovider.WithForeground(ctx)
+	}
 	ctx, cancel := context.WithTimeout(ctx, a.Timeout)
 	defer cancel()
 
-	tools := &personalTools{timezone: a.Timezone, store: a.Store, log: a.Log, input: input, event: input.Event, taskIDs: make(map[int64]struct{})}
+	tools := &personalTools{factRootID: a.FactRootID, sandboxEnabled: a.SandboxEnabled, delegations: a.Delegations, timezone: a.Timezone, store: a.Store, log: a.Log, input: input, event: input.Event, taskIDs: make(map[int64]struct{})}
 	registeredTools, err := tools.build()
 	if err != nil {
 		return personal.TurnOutput{}, fmt.Errorf("build personal tools: %w", err)
@@ -111,6 +118,15 @@ func (a *MainAgent) Think(ctx context.Context, input personal.TurnInput) (person
 		return personal.TurnOutput{}, err
 	}
 	registeredTools = append(registeredTools, readTools...)
+	if a.Delegations != nil && (input.Event.Kind == personal.EventUser || input.Event.Kind == personal.EventTask) {
+		scope := personal.ReadScope{EventID: input.Event.ID}
+		previews, err := agentctx.PreviewReadTools(a.Delegations.Store, scope)
+		if err != nil {
+			return personal.TurnOutput{}, err
+		}
+		registeredTools = append(registeredTools, previews...)
+	}
+
 	progressTools, err := agentctx.ProgressTools(agentctx.ProgressToolsConfig{Store: a.Store, Scope: personal.ReadScope{EventID: input.Event.ID}})
 	if err != nil {
 		return personal.TurnOutput{}, err
@@ -142,6 +158,18 @@ func (a *MainAgent) Think(ctx context.Context, input personal.TurnInput) (person
 		return personal.TurnOutput{}, err
 	}
 	instruction := personalInstruction(a.Persona, a.Profile, input.Event.Kind == personal.EventTask && input.Schedule != nil, a.Archive != nil)
+	if a.SandboxEnabled {
+		instruction += "\n\n" + sandboxFileDeliveryInstruction
+	} else if turnHasFileDeliveryPlan(input) || len(input.PlannedFiles) > 0 {
+		instruction += "\n\n" + frozenFileDeliveryInstruction
+	}
+	if a.FactRootID != "" {
+		instruction += "\n用户要求维护事实目录时，以直接用户请求整句话确定操作和子路径。在建任务或修改目标时，通过 fact_scope 分别分配读取、创建、替换和删除权限。索引去重只改索引。明确要求文件去重时才能删除重复副本。修改目标时按新请求重新给出必要范围，继续同一版本沿用其授权。"
+	}
+
+	if a.Delegations != nil {
+		instruction += "\n\n" + a.Delegations.instruction()
+	}
 	view, err := assembleTurn(ctx, input, instruction, registeredTools, budgetModel.Limits())
 	if err != nil {
 		return personal.TurnOutput{}, err
@@ -271,6 +299,14 @@ func taskOutcomeRequiresNotification(input personal.TurnInput) bool {
 		}
 	}
 	return false
+}
+
+func turnHasFileDeliveryPlan(input personal.TurnInput) bool {
+	if input.CurrentRun == nil || input.CurrentRun.Input == "" {
+		return false
+	}
+	frozen, err := personal.DecodeTaskInput(input.CurrentRun.Input)
+	return err == nil && frozen.FileDelivery != nil
 }
 
 func consumePersonalEvents(it *adk.AsyncIterator[*adk.TypedAgentEvent[*schema.AgenticMessage]], interim ...func(string) error) (string, error) {

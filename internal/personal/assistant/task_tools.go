@@ -3,21 +3,30 @@ package assistant
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
+	"github.com/eino-contrib/jsonschema"
 
 	"kagari/internal/personal"
 	"kagari/internal/personal/agentctx"
+	"kagari/internal/personal/subagent"
 )
 
 // Task tools own direct-user task mutations and task/run queries.
 func (p *personalTools) taskTools() ([]tool.BaseTool, error) {
-	createTask, err := utils.InferTool("create_task", "为明确的新目标创建后台任务并排队；只允许直接用户事件。收到失败结果后修正参数并沿用返回的 action_id 重试。", func(ctx context.Context, a createTaskArgs) (personalToolReply, error) {
+	schemaForTask := taskSchemaModifier(p.sandboxEnabled, p.factRootID != "", p.hasSubagents())
+	createDescription := "为明确的新目标创建后台任务并排队；只允许直接用户事件。收到失败结果后修正参数并沿用返回的 action_id 重试。"
+	if p.sandboxEnabled {
+		createDescription += " 当前消息含附件、任务选了附件或首批有 sandbox 作业时，明确传 file_delivery。没有要发的文件时传 {files:[]}，否则列出文件和交付顺序。多份文件依赖同一处理产物时，在同一首批 jobs 中声明共享产物和消费它的作业。"
+	}
+	createTask, err := utils.InferTool("create_task", createDescription, func(ctx context.Context, a createTaskArgs) (personalToolReply, error) {
 		if err := p.directUserMutation(); err != nil {
 			return taskActionToolError(a.ActionID, err), nil
 		}
+		a.Attachments = a.selectedAttachmentIDs(p.event.Attachments)
 		actionArgs := a
 		actionArgs.ActionID = ""
 		attempt, err := p.beginTaskAction("create_task", a.ActionID, 0, taskActionTarget(a.Title), actionArgs)
@@ -28,6 +37,13 @@ func (p *personalTools) taskTools() ([]tool.BaseTool, error) {
 		if strings.TrimSpace(a.Title) == "" || strings.TrimSpace(a.Goal) == "" {
 			return fail(fmt.Errorf("title and goal are required"))
 		}
+		rootID := ""
+		if a.FactScope != nil {
+			if p.factRootID == "" {
+				return fail(fmt.Errorf("fact directory is unavailable"))
+			}
+			rootID = p.factRootID
+		}
 		attachments, err := agentctx.ResolveAttachments(ctx, p.store, a.Attachments)
 		if err != nil {
 			return fail(err)
@@ -36,7 +52,17 @@ func (p *personalTools) taskTools() ([]tool.BaseTool, error) {
 		if err != nil {
 			return fail(err)
 		}
-		task, run, err := p.store.CreateTask(ctx, p.event.ID, key, a.Title, personal.TaskInput{Goal: a.Goal, Context: a.Context, Attachments: attachments, SourceRunIDs: a.SourceRunIDs, MemoryRefs: a.MemoryRefs})
+		jobs, err := p.delegations.freeze(ctx, p.event.ID, key, "create_task", a.Jobs)
+		if err != nil {
+			return fail(err)
+		}
+		if requiresFileDeliveryDecision(len(p.event.Attachments) > 0, len(attachments), jobs, p.sandboxEnabled) && a.FileDelivery == nil {
+			return fail(fmt.Errorf("file_delivery is required for this attachment or sandbox task; pass {files:[]} when no files should be delivered"))
+		}
+		if err := validateFileDeliveryArgument(a.FileDelivery); err != nil {
+			return fail(err)
+		}
+		task, run, err := p.store.CreateTask(ctx, p.event.ID, key, a.Title, personal.TaskInput{Jobs: jobs, FileDelivery: selectedFileDeliveryPlan(a.FileDelivery), FactScope: a.FactScope, FactRootID: rootID, Goal: a.Goal, Context: a.Context, Attachments: attachments, SourceRunIDs: a.SourceRunIDs, MemoryRefs: a.MemoryRefs})
 		if err != nil {
 			return fail(err)
 		}
@@ -51,8 +77,11 @@ func (p *personalTools) taskTools() ([]tool.BaseTool, error) {
 		}
 		p.addSupplementalTask(task.ID, purpose)
 		p.succeedTaskAction(attempt)
+		if len(a.Jobs) > 0 {
+			run = personal.RunCard(run)
+		}
 		return personalToolReply{ActionID: attempt.actionID, OK: true, Queued: run.Status == personal.RunQueued, Task: &task, Run: &run}, nil
-	})
+	}, schemaForTask)
 	if err != nil {
 		return nil, err
 	}
@@ -101,7 +130,11 @@ func (p *personalTools) taskTools() ([]tool.BaseTool, error) {
 		return nil, err
 	}
 
-	updateTask, err := utils.InferTool("update_task", "由直接用户事件更新任务目标，并排队新版本。使用当前 revision；省略 attachments 保留原材料，空数组清除选定材料。收到失败结果后修正参数并沿用返回的 action_id 重试。", func(ctx context.Context, a reviseTaskArgs) (personalToolReply, error) {
+	updateDescription := "由直接用户事件更新任务目标，并排队新版本。使用当前 revision；省略 attachments 保留原材料，空数组清除选定材料。收到失败结果后修正参数并沿用返回的 action_id 重试。"
+	if p.sandboxEnabled {
+		updateDescription += " 当前消息含附件、新版本选了附件或首批有 sandbox 作业时，明确传 file_delivery。没有要发的文件时传 {files:[]}，否则列出文件和交付顺序，并在 jobs 中提供该版本的首批作业。"
+	}
+	updateTask, err := utils.InferTool("update_task", updateDescription, func(ctx context.Context, a reviseTaskArgs) (personalToolReply, error) {
 		if err := p.directUserMutation(); err != nil {
 			return taskActionToolError(a.ActionID, err), nil
 		}
@@ -114,6 +147,13 @@ func (p *personalTools) taskTools() ([]tool.BaseTool, error) {
 		fail := func(err error) (personalToolReply, error) { return p.failTaskAction(attempt, err), nil }
 		if a.TaskID <= 0 || a.ExpectedRevision <= 0 || strings.TrimSpace(a.Goal) == "" {
 			return fail(fmt.Errorf("task_id, expected_revision and goal are required"))
+		}
+		rootID := ""
+		if a.FactScope != nil {
+			if p.factRootID == "" {
+				return fail(fmt.Errorf("fact directory is unavailable"))
+			}
+			rootID = p.factRootID
 		}
 		attachments, err := agentctx.ResolveAttachments(ctx, p.store, a.Attachments)
 		if err != nil {
@@ -133,7 +173,17 @@ func (p *personalTools) taskTools() ([]tool.BaseTool, error) {
 		if err != nil {
 			return fail(err)
 		}
-		task, run, err := p.store.ReviseTask(ctx, p.event.ID, key, a.TaskID, a.ExpectedRevision, personal.TaskInput{Goal: a.Goal, Context: a.Context, Attachments: attachments, SourceRunIDs: a.SourceRunIDs, MemoryRefs: a.MemoryRefs})
+		jobs, err := p.delegations.freeze(ctx, p.event.ID, key, "update_task", a.Jobs)
+		if err != nil {
+			return fail(err)
+		}
+		if requiresFileDeliveryDecision(len(p.event.Attachments) > 0, len(attachments), jobs, p.sandboxEnabled) && a.FileDelivery == nil {
+			return fail(fmt.Errorf("file_delivery is required for this attachment or sandbox task; pass {files:[]} when no files should be delivered"))
+		}
+		if err := validateFileDeliveryArgument(a.FileDelivery); err != nil {
+			return fail(err)
+		}
+		task, run, err := p.store.ReviseTask(ctx, p.event.ID, key, a.TaskID, a.ExpectedRevision, personal.TaskInput{Jobs: jobs, FileDelivery: selectedFileDeliveryPlan(a.FileDelivery), FactScope: a.FactScope, FactRootID: rootID, Goal: a.Goal, Context: a.Context, Attachments: attachments, SourceRunIDs: a.SourceRunIDs, MemoryRefs: a.MemoryRefs})
 		if err != nil {
 			return fail(err)
 		}
@@ -148,8 +198,11 @@ func (p *personalTools) taskTools() ([]tool.BaseTool, error) {
 		}
 		p.addSupplementalTask(task.ID, purpose)
 		p.succeedTaskAction(attempt)
+		if len(a.Jobs) > 0 {
+			run = personal.RunCard(run)
+		}
 		return personalToolReply{ActionID: attempt.actionID, OK: true, Queued: run.Status == personal.RunQueued, Task: &task, Run: &run}, nil
-	})
+	}, schemaForTask)
 	if err != nil {
 		return nil, err
 	}
@@ -233,7 +286,17 @@ func (p *personalTools) taskTools() ([]tool.BaseTool, error) {
 		if err != nil {
 			return fail(err)
 		}
-		task, run, err := p.store.ContinueTask(ctx, p.event.ID, key, a.TaskID, a.ExpectedRevision, a.Step, a.ExtendBudget)
+		var task personal.Task
+		var run personal.Run
+		if len(a.Jobs) == 0 {
+			task, run, err = p.store.ContinueTask(ctx, p.event.ID, key, a.TaskID, a.ExpectedRevision, a.Step, a.ExtendBudget)
+		} else {
+			jobs, freezeErr := p.delegations.freeze(ctx, p.event.ID, key, "continue_task", a.Jobs)
+			if freezeErr != nil {
+				return fail(freezeErr)
+			}
+			task, run, err = p.delegations.Store.ContinueTaskWithJobs(ctx, p.event.ID, key, a.TaskID, a.ExpectedRevision, a.Step, a.ExtendBudget, jobs)
+		}
 		if err != nil {
 			return fail(err)
 		}
@@ -252,13 +315,20 @@ func (p *personalTools) taskTools() ([]tool.BaseTool, error) {
 		} else if p.event.Kind == personal.EventTask {
 			p.callbackFailure = nil
 		}
+		if len(a.Jobs) > 0 {
+			run = personal.RunCard(run)
+		}
 		return personalToolReply{ActionID: replyActionID, OK: true, Queued: run.Status == personal.RunQueued, Task: &task, Run: &run}, nil
-	})
+	}, schemaForTask)
 	if err != nil {
 		return nil, err
 	}
 
-	settleTask, err := utils.InferTool("settle_task", "在同一事务中结束当前任务并保存交付意图。status 只能为 completed、waiting_input 或 failed。summary 是保存在任务上的内部成果摘要，必须与 delivery 分开填写。delivery.text 是面向用户的结案消息，写实际结论、失败原因或必要问题及来源链接；delivery.attachments 必须显式提供有序文件 ID 列表，无附件时传 []。仅附件交付可将 text 设为空，但 summary 仍不能为空。先显式选择要发送的文件；保存过的文件不会自动成为交付物。此操作保存生成意图，不代表渠道已接受发送。", func(ctx context.Context, a settleTaskArgs) (personalToolReply, error) {
+	settleDescription := "在同一事务中结束任务并保存交付意图。status 只能为 completed、waiting_input 或 failed。summary 写内部成果摘要。delivery.text 写面向用户的结论、失败原因或必要问题及来源链接。delivery.attachments 按交付顺序列出实际选择的附件 ID，无附件时传 []。仅交付附件时 text 可为空，summary 仍须填写。渠道是否接受需查回执。"
+	if p.sandboxEnabled || len(p.input.PlannedFiles) > 0 || turnHasFileDeliveryPlan(p.input) {
+		settleDescription += " file_delivery 计划中的文件按顺序自动发送，delivery.attachments 只列计划外选定的文件。结案前检查每份计划文件的回执。"
+	}
+	settleTask, err := utils.InferTool("settle_task", settleDescription, func(ctx context.Context, a settleTaskArgs) (personalToolReply, error) {
 		if err := p.ownTask(a.TaskID); err != nil {
 			return toolError(err), nil
 		}
@@ -367,6 +437,66 @@ func (p *personalTools) taskTools() ([]tool.BaseTool, error) {
 	if p.event.Kind == personal.EventTask {
 		taskTools = append(taskTools, settleTask)
 	}
+	if p.delegations != nil && p.event.Kind == personal.EventUser {
+		preview, err := p.previewTool()
+		if err != nil {
+			return nil, err
+		}
+		taskTools = append(taskTools, preview)
+	}
 	taskTools = append(taskTools, getRun, listRuns)
 	return taskTools, nil
+}
+
+func selectedFileDeliveryPlan(plan *personal.FileDeliveryPlan) *personal.FileDeliveryPlan {
+	if plan == nil || len(plan.Files) == 0 && plan.SharedInput == nil {
+		return nil
+	}
+	return plan
+}
+
+func taskSchemaModifier(sandboxEnabled, factsEnabled, subagentsEnabled bool) utils.Option {
+	return utils.WithSchemaModifier(func(name string, _ reflect.Type, _ reflect.StructTag, schema *jsonschema.Schema) {
+		if name != "_root" || schema.Properties == nil {
+			return
+		}
+		if !sandboxEnabled {
+			schema.Properties.Delete("file_delivery")
+		}
+		if !factsEnabled {
+			schema.Properties.Delete("fact_scope")
+		}
+		if !subagentsEnabled {
+			schema.Properties.Delete("jobs")
+		}
+	})
+}
+
+func (p *personalTools) hasSubagents() bool {
+	return p != nil && p.delegations != nil && len(p.delegations.Definitions) > 0
+}
+
+func validateFileDeliveryArgument(plan *personal.FileDeliveryPlan) error {
+	if plan == nil {
+		return nil
+	}
+	if plan.Files == nil {
+		return fmt.Errorf("file_delivery.files must be a list; pass [] when no files should be delivered")
+	}
+	if len(plan.Files) == 0 && plan.SharedInput == nil && !plan.FilesOnly {
+		return nil
+	}
+	return plan.Validate()
+}
+
+func requiresFileDeliveryDecision(hasEventAttachments bool, selectedAttachmentCount int, jobs []subagent.Job, sandboxEnabled bool) bool {
+	for _, job := range jobs {
+		if job.Frozen != nil && job.Frozen.Executor == "sandbox" {
+			return true
+		}
+	}
+	if !sandboxEnabled {
+		return false
+	}
+	return hasEventAttachments || selectedAttachmentCount > 0
 }

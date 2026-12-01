@@ -29,7 +29,8 @@ func Load(path string) (Config, error) {
 	defaults := map[string]any{
 		"storage.path": "data/kagari-context.db", "profile_path": "profile.md", "log_level": "info",
 		"model.context_window": int64(0), "model.timeout": defaultModelTimeout, "model.max_output_tokens": defaultModelMaxOutputTokens,
-		"reader.timeout": "20s", "reader.max_bytes": 4 << 20, "reader.max_content_chars": 20000,
+		"model.max_concurrent_requests": DefaultModelMaxConcurrentRequests,
+		"reader.timeout":                "20s", "reader.max_bytes": 4 << 20, "reader.max_content_chars": 20000,
 		"reader.max_links": 40, "reader.allowed_non_public_cidrs": []string{},
 		"agent.max_sources": 6,
 		"personal.channel":  "telegram", "personal.timezone": "Asia/Shanghai", "personal.task_concurrency": 4, "personal.task_budget": "30m",
@@ -37,6 +38,9 @@ func Load(path string) (Config, error) {
 		"browser.enabled": false, "browser.command": "npx", "browser.args": []string{"-y", "@playwright/mcp@0.0.82", "--headless", "--isolated", "--codegen", "none"},
 		"agent.max_iterations": 10, "agent.timeout": "3m",
 		"agent.streaming": false,
+		"sandbox.enabled": false, "sandbox.binary": "boxlite", "sandbox.image": "", "sandbox.fact_root": "",
+		"sandbox.cpus": 1, "sandbox.memory_mib": 512, "sandbox.disk_gb": 1, "sandbox.max_processes": 64,
+		"sandbox.output_bytes": 8192, "sandbox.command_timeout": "45s", "sandbox.cleanup_timeout": "20s",
 		"archive.enabled": false, "archive.endpoint": "", "archive.bucket": "", "archive.region": defaultArchiveRegion,
 		"archive.access_key_id": "", "archive.secret_access_key": "",
 	}
@@ -45,7 +49,7 @@ func Load(path string) (Config, error) {
 	}
 	multimodalKeys := []string{
 		"multimodal_model.base_url", "multimodal_model.api_key", "multimodal_model.apiType", "multimodal_model.name",
-		"multimodal_model.timeout", "multimodal_model.max_output_tokens",
+		"multimodal_model.timeout", "multimodal_model.max_output_tokens", "multimodal_model.max_concurrent_requests",
 	}
 	keys := []string{
 		"model.base_url", "model.api_key", "model.apiType", "model.name",
@@ -88,6 +92,7 @@ func Load(path string) (Config, error) {
 	if configured {
 		v.SetDefault("multimodal_model.timeout", defaultModelTimeout)
 		v.SetDefault("multimodal_model.max_output_tokens", defaultModelMaxOutputTokens)
+		v.SetDefault("multimodal_model.max_concurrent_requests", DefaultModelMaxConcurrentRequests)
 	}
 	var cfg Config
 	if err := v.UnmarshalExact(&cfg); err != nil {
@@ -99,6 +104,7 @@ func Load(path string) (Config, error) {
 	if cfg.Archive.Region == "" {
 		cfg.Archive.Region = defaultArchiveRegion
 	}
+	cfg.ConfigFile = v.ConfigFileUsed()
 	return cfg, cfg.Validate(false, false)
 }
 

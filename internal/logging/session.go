@@ -21,19 +21,21 @@ import (
 )
 
 type Options struct {
-	Directory   string
-	StoreID     string
-	InstanceID  string
-	Console     io.Writer
-	Level       zapcore.Level
-	RotateBytes int64
-	MaxBytes    int64
-	MaxAge      time.Duration
-	Secrets     []string
+	MetadataOnly bool
+	Directory    string
+	StoreID      string
+	InstanceID   string
+	Console      io.Writer
+	Level        zapcore.Level
+	RotateBytes  int64
+	MaxBytes     int64
+	MaxAge       time.Duration
+	Secrets      []string
 }
 
 type Session struct {
-	Logger *zap.Logger
+	metadataOnly bool
+	Logger       *zap.Logger
 
 	dir             string
 	storeID         string
@@ -113,7 +115,7 @@ func open(options Options, writeFile func(*os.File, []byte) (int, error)) (*Sess
 	}
 	sort.Slice(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
 	s := &Session{
-		dir: dir, storeID: options.StoreID, instanceID: options.InstanceID,
+		metadataOnly: options.MetadataOnly, dir: dir, storeID: options.StoreID, instanceID: options.InstanceID,
 		console: options.Console, level: options.Level,
 		rotateBytes: options.RotateBytes, maxBytes: options.MaxBytes,
 		maxAge: options.MaxAge, secrets: secrets,
@@ -226,6 +228,18 @@ func (s *Session) writeEntry(entry zapcore.Entry, fields []zap.Field) {
 		return
 	}
 	s.seq++
+	if s.metadataOnly {
+		kept := make([]zap.Field, 0, len(fields))
+		for _, field := range fields {
+			if _, ok := consoleMetadataKeys[normalizeKey(field.Key)]; ok {
+				switch field.Type {
+				case zapcore.StringType, zapcore.BoolType, zapcore.DurationType, zapcore.Int64Type, zapcore.Int32Type, zapcore.Int16Type, zapcore.Int8Type, zapcore.Uint64Type, zapcore.Uint32Type, zapcore.Uint16Type, zapcore.Uint8Type:
+					kept = append(kept, field)
+				}
+			}
+		}
+		fields = kept
+	}
 	base := map[string]any{}
 	encoded, err := zapcore.NewJSONEncoder(zapcore.EncoderConfig{
 		MessageKey: "msg", LevelKey: "level", TimeKey: "timestamp",
@@ -332,7 +346,7 @@ var consoleMetadataKeys = map[string]struct{}{
 	"toolname": {}, "totaltokens": {}, "eventstatus": {}, "conflictcount": {}, "replypartcount": {},
 	"requeuedevents": {}, "requeuedruns": {}, "uncertainsends": {}, "silent": {}, "uncertain": {},
 	"updateid": {}, "messageid": {},
-	"logdirectory": {},
+	"logdirectory": {}, "elapsed": {}, "exitcode": {}, "stdoutbytes": {}, "stderrbytes": {}, "stdoutcollectedbytes": {}, "stderrcollectedbytes": {}, "stdouttruncated": {}, "stderrtruncated": {}, "image": {}, "cachehit": {},
 }
 
 func (s *Session) writeConsoleLocked(record map[string]any) {

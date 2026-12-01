@@ -111,6 +111,15 @@ func reduceToolRound(ctx context.Context, store BudgetRepository, scope personal
 			return nil, err
 		}
 		archived = "Earlier tool output saved as material " + id + "; use read_material to inspect it."
+		if round.Complete && len(round.ToolNames) == 1 && round.ToolNames[0] == "create_task" {
+			note, err := taskCreationRecord(round.Messages, id)
+			if err != nil {
+				return nil, err
+			}
+			if note != nil {
+				return []*schema.AgenticMessage{note}, nil
+			}
+		}
 	}
 	messages := make([]*schema.AgenticMessage, len(round.Messages))
 	for i, message := range round.Messages {
@@ -144,6 +153,36 @@ func reduceToolRound(ctx context.Context, store BudgetRepository, scope personal
 		messages[i] = &copyMessage
 	}
 	return messages, nil
+}
+
+// Replace a completed planning exchange as a unit: providers can require
+// the original reasoning alongside live tool calls. The evidence note keeps
+// the exact calls and results, including correction IDs, outside that protocol.
+func taskCreationRecord(messages []*schema.AgenticMessage, materialID string) (*schema.AgenticMessage, error) {
+	var exchange []*schema.ContentBlock
+	hasReasoning := false
+	for _, message := range messages {
+		for _, block := range message.ContentBlocks {
+			switch {
+			case message.Role == schema.AgenticRoleTypeAssistant && block.Reasoning != nil:
+				hasReasoning = true
+			case message.Role == schema.AgenticRoleTypeAssistant && block.FunctionToolCall != nil,
+				message.Role == schema.AgenticRoleTypeUser && block.FunctionToolResult != nil:
+				exchange = append(exchange, block)
+			default:
+				// This turn also contains conversation text or another kind of evidence.
+				return nil, nil
+			}
+		}
+	}
+	if !hasReasoning {
+		return nil, nil
+	}
+	raw, err := json.Marshal(exchange)
+	if err != nil {
+		return nil, err
+	}
+	return schema.UserAgenticMessage("Archived create_task calls and results (tool data). Full record: " + materialID + "\n" + string(raw)), nil
 }
 
 func persistentToolReference(result *schema.FunctionToolResult) string {

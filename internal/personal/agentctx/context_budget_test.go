@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/schema"
 
 	"kagari/internal/domain"
@@ -127,4 +128,69 @@ type failingArchive struct {
 
 func (s failingArchive) SaveToolRecord(context.Context, personal.ReadScope, string, personal.ToolRecord) (string, error) {
 	return "", s.failure
+}
+
+func TestTaskCreationRetryFitsAfterArchivingReasoning(t *testing.T) {
+	ctx := context.Background()
+	store := testkit.Store(t, ":memory:", time.Minute)
+	run := testkit.CreateRunningTask(t, store, "budget", personal.TaskInput{Goal: "Check orders"})
+	for _, tc := range []struct{ name, result string }{
+		{"rejected", `{"ok":false,"action_id":"task-action-1","error":"job selects an attachment outside the task"}`},
+		{"queued", `{"ok":true,"action_id":"task-action-1","queued":true,"task":{"id":1},"run":{"id":2}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			round := contextToolRound("create_task", tc.result)
+			call := round.Messages[0].ContentBlocks[0]
+			call.FunctionToolCall.Arguments = `{"title":"Check orders"}`
+			round.Messages[0].ContentBlocks = append([]*schema.ContentBlock{schema.NewContentBlock(&schema.Reasoning{Text: strings.Repeat("r", 35000)})}, call)
+			checkTaskCreationRetry(t, ctx, store, personal.ReadScope{RunID: run.ID}, round.Messages)
+		})
+	}
+}
+
+func checkTaskCreationRetry(t *testing.T, ctx context.Context, store BudgetRepository, scope personal.ReadScope, round []*schema.AgenticMessage) {
+	t.Helper()
+	limits, err := inputbudget.NewLimits(131072, 32768)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture := &testkit.ResponsesFixture{T: t}
+	m, err := inputbudget.NewAgenticModel(fixture.RawModel(t), inputbudget.ModelConfig{Limits: limits})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := BudgetHandler(ctx, m, store, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages := []*schema.AgenticMessage{schema.SystemAgenticMessage(strings.Repeat("s", 60500)), schema.UserAgenticMessage("Process the attached orders")}
+	messages = append(messages, round...)
+	estimate := func(msgs []*schema.AgenticMessage) int64 {
+		e, err := inputbudget.EstimateAgenticInput(msgs, nil, nil, nil, nil, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e.TotalBytes
+	}
+	if estimate(messages) <= limits.Hard {
+		t.Fatal("input should exceed the hard limit")
+	}
+	state := &adk.TypedChatModelAgentState[*schema.AgenticMessage]{Messages: messages}
+	_, got, err := h.BeforeModelRewriteState(ctx, state, &adk.TypedModelContext[*schema.AgenticMessage]{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Messages) != 3 || got.Messages[0] != messages[0] || got.Messages[1] != messages[1] || estimate(got.Messages) > limits.Hard {
+		t.Fatal("retry does not fit with original request intact")
+	}
+	note := got.Messages[2].ContentBlocks[0].UserInputText.Text
+	_, raw, ok := strings.Cut(note, "\n")
+	var evidence []*schema.ContentBlock
+	if !ok || json.Unmarshal([]byte(raw), &evidence) != nil || !reflect.DeepEqual(evidence, []*schema.ContentBlock{round[0].ContentBlocks[1], round[1].ContentBlocks[0]}) {
+		t.Fatal("archived call arguments or tool response changed")
+	}
+	if len(personal.MaterialReferences(note)) != 1 || strings.Contains(note, `"reasoning"`) {
+		t.Fatal("archived round did not retain a readable reference with reasoning excluded")
+	}
+	t.Logf("input bytes before=%d after=%d limit=%d", estimate(messages), estimate(got.Messages), limits.Hard)
 }

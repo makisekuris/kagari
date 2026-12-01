@@ -10,6 +10,8 @@ import (
 
 	"kagari/internal/channel"
 	"kagari/internal/domain"
+	"kagari/internal/factdir"
+	"kagari/internal/personal/subagent"
 )
 
 type RunKind string
@@ -62,6 +64,10 @@ type Task struct {
 
 // TaskInput freezes the goal and relevant context for one execution.
 type TaskInput struct {
+	FactRootID   string               `json:"fact_root_id,omitempty"`
+	FactScope    *factdir.Scope       `json:"fact_scope,omitempty"`
+	FileDelivery *FileDeliveryPlan    `json:"file_delivery,omitempty"`
+	Jobs         []subagent.Job       `json:"jobs,omitempty"`
 	InputEvents  []TaskInputReference `json:"input_events,omitempty"`
 	SourceRunIDs []int64              `json:"source_run_ids,omitempty"`
 	MemoryRefs   []string             `json:"memory_refs,omitempty"`
@@ -90,6 +96,11 @@ func DecodeTaskInput(raw string) (TaskInput, error) {
 	if strings.TrimSpace(input.Goal) == "" {
 		return TaskInput{}, errors.New("personal: task goal is required")
 	}
+	if input.FileDelivery != nil {
+		if err := input.FileDelivery.Validate(); err != nil {
+			return TaskInput{}, err
+		}
+	}
 	return input, nil
 }
 
@@ -109,6 +120,8 @@ type Run struct {
 }
 
 type StageResult struct {
+	FactChanges     []factdir.Result     `json:"fact_changes,omitempty"`
+	Delegations     *subagent.Archive    `json:"delegations,omitempty"`
 	Progress        []ProgressUpdate     `json:"progress,omitempty"`
 	AppliedInputIDs []int64              `json:"applied_input_ids,omitempty"`
 	Summary         string               `json:"summary"`

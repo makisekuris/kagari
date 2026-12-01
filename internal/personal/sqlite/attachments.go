@@ -31,76 +31,99 @@ func (s *Store) attachmentDir(ctx context.Context) (string, error) {
 	if id == "" {
 		return "", errors.New("personal: attachment store identity is missing")
 	}
+	return storeAttachmentDir(baseDir, id)
+}
+
+func storeAttachmentDir(baseDir, id string) (string, error) {
+	if strings.ContainsAny(id, `/\`) {
+		return "", errors.New("personal: invalid attachment store identity")
+	}
 	return filepath.Join(baseDir, "attachments-"+id), nil
 }
 
-func (s *Store) SaveAttachment(ctx context.Context, name, mediaType string, source io.Reader) (channel.Attachment, error) {
-	var result channel.Attachment
+func (s *Store) prepareAttachmentDir(ctx context.Context) (string, error) {
+	if _, err := s.EnsureIdentity(ctx); err != nil {
+		return "", err
+	}
+	dir, err := s.attachmentDir(ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", fmt.Errorf("personal: create attachment directory: %w", err)
+	}
+	dirInfo, err := os.Lstat(dir)
+	if err != nil {
+		return "", err
+	}
+	if !dirInfo.IsDir() || dirInfo.Mode()&os.ModeSymlink != 0 {
+		return "", errors.New("personal: attachment directory must be a real directory")
+	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		return "", fmt.Errorf("personal: secure attachment directory: %w", err)
+	}
+	return dir, nil
+}
+
+type stagedAttachment struct {
+	attachment channel.Attachment
+	temporary  string
+	final      string
+}
+
+func stageAttachmentFile(dir, name, mediaType string, source io.Reader) (stagedAttachment, error) {
+	var staged stagedAttachment
 	if source == nil {
-		return result, errors.New("personal: attachment contents are required")
+		return staged, errors.New("personal: attachment contents are required")
 	}
 	name = personal.SafeAttachmentName(name)
 	if name == "" {
-		return result, errors.New("personal: attachment name is required")
+		return staged, errors.New("personal: attachment name is required")
 	}
 	mediaType = strings.TrimSpace(mediaType)
 	if mediaType != "" {
 		parsed, _, parseErr := mime.ParseMediaType(mediaType)
 		if parseErr != nil {
-			return result, fmt.Errorf("personal: invalid attachment media type: %w", parseErr)
+			return staged, fmt.Errorf("personal: invalid attachment media type: %w", parseErr)
 		}
 		mediaType = parsed
 	}
-	if _, err := s.EnsureIdentity(ctx); err != nil {
-		return result, err
-	}
-	dir, err := s.attachmentDir(ctx)
-	if err != nil {
-		return result, err
-	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return result, fmt.Errorf("personal: create attachment directory: %w", err)
-	}
-	dirInfo, err := os.Lstat(dir)
-	if err != nil {
-		return result, err
-	}
-	if !dirInfo.IsDir() || dirInfo.Mode()&os.ModeSymlink != 0 {
-		return result, errors.New("personal: attachment directory must be a real directory")
-	}
-	if err := os.Chmod(dir, 0700); err != nil {
-		return result, fmt.Errorf("personal: secure attachment directory: %w", err)
-	}
 	var rawID [16]byte
 	if _, err := rand.Read(rawID[:]); err != nil {
-		return result, fmt.Errorf("personal: create attachment ID: %w", err)
+		return staged, fmt.Errorf("personal: create attachment ID: %w", err)
 	}
 	id := hex.EncodeToString(rawID[:])
-	finalPath := filepath.Join(dir, id+".bin")
 	tmp, err := os.CreateTemp(dir, ".pending-*")
 	if err != nil {
-		return result, fmt.Errorf("personal: create attachment file: %w", err)
+		return staged, fmt.Errorf("personal: create attachment file: %w", err)
 	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
+	staged = stagedAttachment{
+		attachment: channel.Attachment{ID: id, Name: name, MIME: mediaType},
+		temporary:  tmp.Name(),
+		final:      filepath.Join(dir, id+".bin"),
+	}
+	failed := true
+	defer func() {
+		_ = tmp.Close()
+		if failed {
+			_ = os.Remove(staged.temporary)
+		}
+	}()
 	var prefix strings.Builder
 	limited := io.LimitReader(source, channel.MaxFileBytes+1)
 	reader := io.TeeReader(limited, &limitedPrefix{builder: &prefix, limit: 512})
-	size, copyErr := io.Copy(tmp, reader)
-	if copyErr != nil {
-		_ = tmp.Close()
-		return result, fmt.Errorf("personal: save attachment bytes: %w", copyErr)
+	size, err := io.Copy(tmp, reader)
+	if err != nil {
+		return stagedAttachment{}, fmt.Errorf("personal: save attachment bytes: %w", err)
 	}
 	if size > channel.MaxFileBytes {
-		_ = tmp.Close()
-		return result, fmt.Errorf("personal: attachment exceeds %d bytes", channel.MaxFileBytes)
+		return stagedAttachment{}, fmt.Errorf("personal: attachment exceeds %d bytes", channel.MaxFileBytes)
 	}
 	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return result, fmt.Errorf("personal: sync attachment: %w", err)
+		return stagedAttachment{}, fmt.Errorf("personal: sync attachment: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return result, fmt.Errorf("personal: close attachment: %w", err)
+		return stagedAttachment{}, fmt.Errorf("personal: close attachment: %w", err)
 	}
 	if mediaType == "" {
 		mediaType = mime.TypeByExtension(filepath.Ext(name))
@@ -111,31 +134,73 @@ func (s *Store) SaveAttachment(ctx context.Context, name, mediaType string, sour
 	if mediaType == "application/octet-stream" {
 		mediaType = ""
 	}
-	if err := os.Rename(tmpPath, finalPath); err != nil {
-		return result, fmt.Errorf("personal: publish attachment: %w", err)
+	staged.attachment.MIME = mediaType
+	staged.attachment.Size = size
+	failed = false
+	return staged, nil
+}
+
+func publishStagedAttachment(staged stagedAttachment) error {
+	if err := os.Rename(staged.temporary, staged.final); err != nil {
+		return fmt.Errorf("personal: publish attachment: %w", err)
 	}
-	dirHandle, err := os.Open(dir)
+	dirHandle, err := os.Open(filepath.Dir(staged.final))
 	if err != nil {
-		_ = os.Remove(finalPath)
-		return result, fmt.Errorf("personal: open attachment directory: %w", err)
+		return fmt.Errorf("personal: open attachment directory: %w", err)
 	}
 	if err := dirHandle.Sync(); err != nil {
 		_ = dirHandle.Close()
-		_ = os.Remove(finalPath)
-		return result, fmt.Errorf("personal: sync attachment directory: %w", err)
+		return fmt.Errorf("personal: sync attachment directory: %w", err)
 	}
 	if err := dirHandle.Close(); err != nil {
-		_ = os.Remove(finalPath)
-		return result, fmt.Errorf("personal: close attachment directory: %w", err)
+		return fmt.Errorf("personal: close attachment directory: %w", err)
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO personal_attachments(id,name,mime,size,path,status,created_at)
-		VALUES(?,?,?,?,?,'available',?)`, id, name, mediaType, size, finalPath, timestamp(time.Now()))
+	return nil
+}
+
+func cleanupStagedAttachment(staged stagedAttachment) {
+	if staged.temporary != "" {
+		_ = os.Remove(staged.temporary)
+	}
+	if staged.final != "" {
+		_ = os.Remove(staged.final)
+	}
+}
+
+type attachmentInserter interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func insertAttachmentMetadata(ctx context.Context, exec attachmentInserter, staged stagedAttachment) error {
+	_, err := exec.ExecContext(ctx, `INSERT INTO personal_attachments(id,name,mime,size,path,status,created_at)
+		VALUES(?,?,?,?,?,'available',?)`, staged.attachment.ID, staged.attachment.Name, staged.attachment.MIME,
+		staged.attachment.Size, staged.final, timestamp(time.Now()))
+	return err
+}
+
+func (s *Store) SaveAttachment(ctx context.Context, name, mediaType string, source io.Reader) (channel.Attachment, error) {
+	dir, err := s.prepareAttachmentDir(ctx)
 	if err != nil {
-		_ = os.Remove(finalPath)
-		return result, fmt.Errorf("personal: save attachment metadata: %w", err)
+		return channel.Attachment{}, err
 	}
-	result = channel.Attachment{ID: id, Name: name, MIME: mediaType, Size: size}
-	return result, nil
+	staged, err := stageAttachmentFile(dir, name, mediaType, source)
+	if err != nil {
+		return channel.Attachment{}, err
+	}
+	persisted := false
+	defer func() {
+		if !persisted {
+			cleanupStagedAttachment(staged)
+		}
+	}()
+	if err := publishStagedAttachment(staged); err != nil {
+		return channel.Attachment{}, err
+	}
+	if err := insertAttachmentMetadata(ctx, s.db, staged); err != nil {
+		return channel.Attachment{}, fmt.Errorf("personal: save attachment metadata: %w", err)
+	}
+	persisted = true
+	return staged.attachment, nil
 }
 
 type limitedPrefix struct {
@@ -194,7 +259,11 @@ func (s *Store) checkAttachmentFile(ctx context.Context, query attachmentQuery, 
 	if _, err := hex.DecodeString(id); err != nil {
 		return errors.New("attachment ID is invalid")
 	}
-	want := filepath.Join(baseDir, "attachments-"+storeID, id+".bin")
+	dir, err := storeAttachmentDir(baseDir, storeID)
+	if err != nil {
+		return err
+	}
+	want := filepath.Join(dir, id+".bin")
 	if len(id) != 32 || filepath.Clean(path) != want {
 		return errors.New("attachment path is outside the controlled directory")
 	}
@@ -453,7 +522,11 @@ func (s *Store) validateStoredAttachment(ctx context.Context, tx *sql.Tx, id str
 	if _, err := hex.DecodeString(id); err != nil {
 		return attachment, fmt.Errorf("personal: attachment %q has an unsafe ID", id)
 	}
-	want := filepath.Join(baseDir, "attachments-"+storeID, id+".bin")
+	dir, err := storeAttachmentDir(baseDir, storeID)
+	if err != nil {
+		return attachment, err
+	}
+	want := filepath.Join(dir, id+".bin")
 	if len(id) != 32 || filepath.Clean(path) != want {
 		return attachment, fmt.Errorf("personal: attachment %q has an unsafe path", id)
 	}

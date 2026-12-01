@@ -20,6 +20,9 @@ func TestConfigEnvironmentAndValidation(t *testing.T) {
 	if c.Model.APIKey != "secret" || len(c.Telegram.AllowedUserIDs) != 2 {
 		t.Fatalf("environment not loaded: %+v", c.Telegram)
 	}
+	if c.Model.EffectiveMaxConcurrentRequests() != DefaultModelMaxConcurrentRequests {
+		t.Fatalf("default model request capacity = %d, want %d", c.Model.EffectiveMaxConcurrentRequests(), DefaultModelMaxConcurrentRequests)
+	}
 	if c.Browser.Enabled {
 		t.Fatal("optional integrations enabled by default")
 	}
@@ -38,6 +41,86 @@ func TestConfigEnvironmentAndValidation(t *testing.T) {
 	}
 	if _, err := Load(path); err == nil {
 		t.Fatal("unknown config accepted")
+	}
+}
+
+func TestSubagentRoleConfigurationAndValidation(t *testing.T) {
+	t.Chdir(t.TempDir())
+	unsetArchiveEnv(t)
+	unsetMultimodalModelEnv(t)
+	if err := os.WriteFile("config.yaml", []byte(`model:
+  max_concurrent_requests: 1
+subagents:
+  roles:
+    - name: citation_checker
+      executor: general
+      model: model
+      tools: [read_material, read_attachment]
+      instruction: Verify each claim against assigned originals.
+      output: Return findings, source locations, and gaps.
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Model.MaxConcurrentRequests != 1 || len(cfg.Subagents.Roles) != 1 || cfg.Subagents.Roles[0].Name != "citation_checker" {
+		t.Fatalf("loaded subagent config = %+v", cfg)
+	}
+	if err := cfg.Validate(false, false); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, body := range []string{
+		`subagents:
+  roles:
+    - name: bad-name
+      executor: general
+      model: model
+      instruction: Read.
+      output: Findings.
+`,
+		`subagents:
+  roles:
+    - name: duplicate
+      executor: general
+      model: model
+      instruction: Read.
+      output: Findings.
+    - name: duplicate
+      executor: general
+      model: model
+      instruction: Read.
+      output: Findings.
+`,
+		`subagents:
+  roles:
+    - name: bad_tool
+      executor: general
+      model: model
+      tools: [write_attachment]
+      instruction: Read.
+      output: Findings.
+`,
+		`subagents:
+  roles:
+    - name: bad_model
+      executor: general
+      model: provider_secret
+      instruction: Read.
+      output: Findings.
+`,
+		`model:
+  max_concurrent_requests: -1
+`,
+	} {
+		if err := os.WriteFile("config.yaml", []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(""); err == nil {
+			t.Fatalf("invalid config accepted: %s", body)
+		}
 	}
 }
 
@@ -241,6 +324,7 @@ func unsetMultimodalModelEnv(t *testing.T) {
 	for _, key := range []string{
 		"KAGARI_MULTIMODAL_MODEL_BASE_URL", "KAGARI_MULTIMODAL_MODEL_NAME", "KAGARI_MULTIMODAL_MODEL_API_KEY",
 		"KAGARI_MULTIMODAL_MODEL_API_TYPE", "KAGARI_MULTIMODAL_MODEL_TIMEOUT", "KAGARI_MULTIMODAL_MODEL_MAX_OUTPUT_TOKENS",
+		"KAGARI_MULTIMODAL_MODEL_MAX_CONCURRENT_REQUESTS",
 	} {
 		value, present := os.LookupEnv(key)
 		if err := os.Unsetenv(key); err != nil {
@@ -517,6 +601,7 @@ func unsetBrowserFallbackEnv(t *testing.T) {
 	t.Helper()
 	for _, key := range []string{
 		"KAGARI_MODEL_CONTEXT_WINDOW",
+		"KAGARI_MODEL_MAX_CONCURRENT_REQUESTS",
 		"KAGARI_PERSONAL_TIMEZONE",
 		"KAGARI_READER_ALLOWED_NON_PUBLIC_CIDRS",
 		"KAGARI_READER_BROWSER_FALLBACK_ENABLED",
@@ -597,4 +682,80 @@ func validConfigForTest() Config {
 	c.Agent.MaxIterations = 10
 	c.Agent.Timeout = 3 * time.Minute
 	return c
+}
+
+func TestSandboxConfigDefaultsAndOverrides(t *testing.T) {
+	t.Chdir(t.TempDir())
+	unsetSandboxEnv(t)
+	t.Setenv("KAGARI_SANDBOX_ENABLED", "false")
+	cfg, err := Load("")
+	if err != nil || cfg.Sandbox.Enabled || cfg.Sandbox.Binary != "boxlite" || cfg.Sandbox.Image != "" || cfg.Sandbox.OutputBytes != 8192 {
+		t.Fatalf("defaults: %+v %v", cfg.Sandbox, err)
+	}
+	t.Setenv("KAGARI_SANDBOX_ENABLED", "true")
+	t.Setenv("KAGARI_SANDBOX_IMAGE", "")
+	if _, err := Load(""); err == nil || !strings.Contains(err.Error(), "sandbox.image") {
+		t.Fatalf("enabled sandbox accepted an empty image or returned an unclear error: %v", err)
+	}
+	t.Setenv("KAGARI_SANDBOX_IMAGE", "registry.local/test:latest")
+	if _, err := Load(""); err == nil || !strings.Contains(err.Error(), "sha256 digest") {
+		t.Fatalf("enabled sandbox accepted an unpinned image or returned an unclear error: %v", err)
+	}
+	t.Setenv("KAGARI_SANDBOX_IMAGE", "registry.local/test@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	t.Setenv("KAGARI_SANDBOX_FACT_ROOT", "notes")
+	t.Setenv("KAGARI_SANDBOX_COMMAND_TIMEOUT", "3s")
+	cfg, err = Load("")
+	if err != nil || cfg.Sandbox.FactRoot != "notes" || cfg.Sandbox.CommandTimeout != 3*time.Second {
+		t.Fatalf("overrides: %+v %v", cfg.Sandbox, err)
+	}
+	t.Setenv("KAGARI_SANDBOX_OUTPUT_BYTES", "65537")
+	if _, err := Load(""); err == nil {
+		t.Fatal("oversized command reply accepted")
+	}
+}
+
+func TestDisabledSandboxRoleCanRemainDormant(t *testing.T) {
+	t.Chdir(t.TempDir())
+	unsetSandboxEnv(t)
+	unsetArchiveEnv(t)
+	unsetMultimodalModelEnv(t)
+	t.Setenv("KAGARI_SANDBOX_ENABLED", "false")
+	if err := os.WriteFile("config.yaml", []byte(`subagents:
+  roles:
+    - name: code_worker
+      executor: sandbox
+      model: model
+      instruction: Process assigned files.
+      output: Return the result and artifact references.
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("disabled sandbox role prevented configuration load: %v", err)
+	}
+	if cfg.Sandbox.Enabled || cfg.Sandbox.Image != "" || len(cfg.Subagents.Roles) != 1 {
+		t.Fatalf("disabled sandbox config = %+v, roles=%+v", cfg.Sandbox, cfg.Subagents.Roles)
+	}
+}
+
+func unsetSandboxEnv(t *testing.T) {
+	t.Helper()
+	for _, name := range []string{
+		"KAGARI_SANDBOX_ENABLED", "KAGARI_SANDBOX_BINARY", "KAGARI_SANDBOX_IMAGE", "KAGARI_SANDBOX_FACT_ROOT",
+		"KAGARI_SANDBOX_CPUS", "KAGARI_SANDBOX_MEMORY_MIB", "KAGARI_SANDBOX_DISK_GB", "KAGARI_SANDBOX_MAX_PROCESSES",
+		"KAGARI_SANDBOX_OUTPUT_BYTES", "KAGARI_SANDBOX_COMMAND_TIMEOUT", "KAGARI_SANDBOX_CLEANUP_TIMEOUT",
+	} {
+		value, present := os.LookupEnv(name)
+		if err := os.Unsetenv(name); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if present {
+				_ = os.Setenv(name, value)
+			} else {
+				_ = os.Unsetenv(name)
+			}
+		})
+	}
 }

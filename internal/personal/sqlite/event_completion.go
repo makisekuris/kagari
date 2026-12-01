@@ -339,6 +339,9 @@ func (s *Store) CompleteEvent(ctx context.Context, eventID int64, output persona
 }
 
 func (s *Store) Recover(ctx context.Context) error {
+	if err := s.recoverOrphanedAttachments(ctx); err != nil {
+		return fmt.Errorf("personal: recover published attachments: %w", err)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -402,6 +405,11 @@ func (s *Store) Recover(ctx context.Context) error {
 		return err
 	}
 	if summary.UncertainSends, err = changedRows(res); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE personal_file_delivery_items SET status='uncertain',detail='outcome unknown after restart'
+		WHERE status='queued' AND outbox_id IN (SELECT id FROM personal_outbox
+			WHERE status='uncertain' AND detail='outcome unknown after restart')`); err != nil {
 		return err
 	}
 	if err := suppressRetiredWaitingRepliesTx(ctx, tx); err != nil {

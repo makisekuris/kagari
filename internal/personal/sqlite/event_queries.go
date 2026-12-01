@@ -19,7 +19,17 @@ func (s *Store) ClaimEvent(ctx context.Context) (*personal.Event, error) {
 	}
 	defer tx.Rollback()
 	var id int64
-	err = tx.QueryRowContext(ctx, `SELECT id FROM personal_events WHERE status='queued' ORDER BY id LIMIT 1`).Scan(&id)
+	// Give ready files time to reach the channel before asking the model to settle.
+	// Missing outputs and terminal delivery failures still need callback review.
+	err = tx.QueryRowContext(ctx, `SELECT e.id FROM personal_events e
+		WHERE e.status='queued' AND NOT EXISTS (
+			SELECT 1 FROM personal_file_delivery_items i
+			JOIN personal_runs r ON r.id=e.run_id AND r.task_id=i.task_id AND r.revision=i.revision
+			JOIN personal_tasks t ON t.id=i.task_id AND t.revision=i.revision
+			LEFT JOIN personal_outbox o ON o.id=i.outbox_id
+			WHERE e.kind='task' AND r.status='completed' AND t.status='awaiting_review'
+			AND ((`+eligibleFileDeliveryFilter+`) OR (i.status='queued' AND o.status IN ('pending','sending')))
+		) ORDER BY e.id LIMIT 1`).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -47,6 +57,26 @@ func (s *Store) ClaimEvent(ctx context.Context) (*personal.Event, error) {
 		return nil, err
 	}
 	return event, nil
+}
+
+// PlannedFileStatuses gives the callback the actual channel state for this revision.
+func (s *Store) PlannedFileStatuses(ctx context.Context, taskID, revision int64) ([]personal.PlannedFileStatus, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT i.name,COALESCE(o.status,i.status),COALESCE(o.receipt_message_id,'')
+		FROM personal_file_delivery_items i LEFT JOIN personal_outbox o ON o.id=i.outbox_id
+		WHERE i.task_id=? AND i.revision=? ORDER BY i.ordinal`, taskID, revision)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var files []personal.PlannedFileStatus
+	for rows.Next() {
+		var file personal.PlannedFileStatus
+		if err := rows.Scan(&file.Name, &file.Status, &file.ReceiptMessageID); err != nil {
+			return nil, err
+		}
+		files = append(files, file)
+	}
+	return files, rows.Err()
 }
 
 type scanner interface{ Scan(...any) error }

@@ -990,15 +990,18 @@ func TestCancelTaskIdempotenceAndLateStageNoop(t *testing.T) {
 func TestPersonalSchemaKeepsChannelTablesWithoutDerivedColumns(t *testing.T) {
 	s := testStore(t, ":memory:", time.Minute)
 	var tables int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name LIKE 'personal_%'`).Scan(&tables); err != nil || tables != 33 {
-		t.Fatalf("personal tables = (%d,%v), want 33", tables, err)
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name LIKE 'personal_%'`).Scan(&tables); err != nil || tables != 43 {
+		t.Fatalf("personal tables = (%d,%v), want 43", tables, err)
 	}
 	for _, table := range []string{
 		"personal_archive_documents", "personal_archive_versions", "personal_archive_requests", "personal_archive_work",
+		"personal_sandbox_artifacts", "personal_sandbox_bindings", "personal_sandbox_dependencies",
+		"personal_delegation_bindings", "personal_delegation_preview_requests", "personal_delegation_preview_snapshots",
+		"personal_delegation_preview_artifacts", "personal_file_delivery_plans", "personal_file_delivery_items",
 	} {
 		var exists int
 		if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&exists); err != nil || exists != 1 {
-			t.Fatalf("archive table %s = (%d,%v), want present", table, exists, err)
+			t.Fatalf("table %s = (%d,%v), want present", table, exists, err)
 		}
 	}
 	for _, field := range []struct{ table, column string }{

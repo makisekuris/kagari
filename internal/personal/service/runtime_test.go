@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strconv"
@@ -37,6 +39,12 @@ func receive[T any](t *testing.T, ch <-chan T) T {
 		t.Fatal("timed out waiting for runtime event")
 		var zero T
 		return zero
+	}
+}
+
+func TestShutdownRollbackKeepsUnrelatedWorkerErrors(t *testing.T) {
+	if !onlyCancellationError(sql.ErrTxDone, context.Canceled) || onlyCancellationError(sql.ErrTxDone, nil) || onlyCancellationError(errors.Join(sql.ErrTxDone, errors.New("write failed")), context.Canceled) {
+		t.Fatal("shutdown rollback must only suppress cancellation-related errors")
 	}
 }
 

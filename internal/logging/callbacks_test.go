@@ -1,9 +1,12 @@
 package logging
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"os"
 	"strings"
 	"testing"
 
@@ -165,4 +168,33 @@ func callbackEvent(t *testing.T, entries []observer.LoggedEntry, message string)
 	}
 	t.Fatalf("event %q not found in %v", message, entries)
 	return observer.LoggedEntry{}
+}
+
+func TestSandboxCallbacksDiscardEchoedContentBeforePersistence(t *testing.T) {
+	const marker = "PRIVATE-SANDBOX-OUTPUT-FIXTURE"
+	dir := t.TempDir()
+	log, err := Open(Options{Directory: dir, Console: io.Discard, MetadataOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithLogger(t.Context(), log.Logger)
+	observer := NewCallbackObserver("task")
+	command := &callbacks.RunInfo{Name: "run_command", Component: components.ComponentOfTool}
+	call := observer.OnStart(ctx, command, &tool.CallbackInput{ArgumentsInJSON: marker})
+	observer.OnEnd(call, command, &tool.CallbackOutput{Response: marker})
+	modelInfo := &callbacks.RunInfo{Name: "fixture", Component: components.ComponentOfAgenticModel}
+	call = observer.OnStart(ctx, modelInfo, &model.AgenticCallbackInput{Messages: []*schema.AgenticMessage{schema.UserAgenticMessage(marker)}})
+	observer.OnEndWithStreamOutput(call, modelInfo, callbackOutputStream(errors.New(marker), &model.AgenticCallbackOutput{Message: assistantChunk(marker)}))
+	observer.Wait()
+	if err := log.Close(); err != nil {
+		t.Fatal(err)
+	}
+	files, err := ListFiles(dir)
+	if err != nil || len(files) != 1 {
+		t.Fatalf("log files: %v, %v", files, err)
+	}
+	raw, err := os.ReadFile(files[0])
+	if err != nil || bytes.Contains(raw, []byte(marker)) || bytes.Contains(raw, []byte(`"payload"`)) || !bytes.Contains(raw, []byte("tool.finished")) || !bytes.Contains(raw, []byte("model.failed")) {
+		t.Fatalf("metadata-only callbacks: %s, %v", raw, err)
+	}
 }

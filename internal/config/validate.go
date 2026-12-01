@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"kagari/internal/inputbudget"
+	"kagari/internal/sandbox"
 )
 
 const (
@@ -57,6 +58,12 @@ func (c Config) Validate(modelRequired, telegramRequired bool) error {
 			return errors.New("multimodal_model.apiType must be responses or chat_completions")
 		}
 	}
+	if c.Model.MaxConcurrentRequests < 0 || c.Model.MaxConcurrentRequests > 128 {
+		return errors.New("model.max_concurrent_requests must be 0 (default 4) or between 1 and 128")
+	}
+	if c.MultimodalModel != nil && (c.MultimodalModel.MaxConcurrentRequests < 0 || c.MultimodalModel.MaxConcurrentRequests > 128) {
+		return errors.New("multimodal_model.max_concurrent_requests must be 0 (default 4) or between 1 and 128")
+	}
 	if c.Personal.Timezone == "Local" {
 		return errors.New("personal.timezone must be a valid IANA time zone")
 	}
@@ -71,6 +78,18 @@ func (c Config) Validate(modelRequired, telegramRequired bool) error {
 	}
 	if c.Browser.Enabled && strings.TrimSpace(c.Browser.Command) == "" {
 		return errors.New("browser.command is required when browser.enabled=true")
+	}
+	if c.Sandbox.Enabled {
+		s := c.Sandbox
+		if strings.TrimSpace(s.Binary) == "" {
+			return errors.New("sandbox.binary is required when sandbox.enabled=true")
+		}
+		if !sandbox.IsPinnedImage(s.Image) {
+			return errors.New("sandbox.image must be pinned to a sha256 digest when sandbox.enabled=true")
+		}
+		if s.CPUs < 1 || s.CPUs > 16 || s.MemoryMiB < 1 || s.DiskGB < 1 || s.MaxProcesses < 2 || s.OutputBytes < 1 || s.OutputBytes > 64<<10 || s.CommandTimeout <= 0 || s.CleanupTimeout <= 0 {
+			return errors.New("invalid sandbox resource limits or timeout")
+		}
 	}
 	if c.Archive.Enabled {
 		if strings.TrimSpace(c.Archive.Endpoint) == "" {
@@ -116,6 +135,9 @@ func (c Config) Validate(modelRequired, telegramRequired bool) error {
 	if c.Agent.MaxSources < 1 || c.Agent.MaxSources > 30 || c.Agent.MaxIterations < 1 {
 		return errors.New("invalid agent reading limits")
 	}
+	if err := c.ValidateSubagents(); err != nil {
+		return err
+	}
 	if modelRequired {
 		if c.Model.ContextWindow <= 0 {
 			return errors.New("model.context_window must be a positive input-plus-output token capacity")
@@ -143,6 +165,68 @@ func (c Config) Validate(modelRequired, telegramRequired bool) error {
 		}
 	}
 	return nil
+}
+
+// ValidateSubagents checks only the named role definitions. Callers that
+// already own model assembly can use it without validating unrelated settings.
+func (c Config) ValidateSubagents() error {
+	return validateSubagentRoles(c.Subagents.Roles, c.Sandbox)
+}
+
+func validateSubagentRoles(roles []SubagentRole, environment Sandbox) error {
+	seen := make(map[string]bool, len(roles))
+	for _, role := range roles {
+		if !validRoleName(role.Name) || seen[role.Name] {
+			return errors.New("subagents.roles names must be unique lowercase identifiers")
+		}
+		seen[role.Name] = true
+		if role.Executor != "general" && role.Executor != "vision" && role.Executor != "sandbox" {
+			return fmt.Errorf("subagents.roles[%s].executor must be general, vision, or sandbox", role.Name)
+		}
+		if role.Model != "model" && role.Model != "multimodal_model" {
+			return fmt.Errorf("subagents.roles[%s].model must reference model or multimodal_model", role.Name)
+		}
+		if (role.Executor == "general" && role.Model != "model") || (role.Executor == "vision" && role.Model != "multimodal_model") || (role.Executor == "sandbox" && role.Model != "model") {
+			return fmt.Errorf("subagents.roles[%s].model does not match its executor", role.Name)
+		}
+		if strings.TrimSpace(role.Instruction) == "" || strings.TrimSpace(role.Output) == "" || len([]rune(role.Instruction)) > 16000 || len([]rune(role.Output)) > 8000 {
+			return fmt.Errorf("subagents.roles[%s] requires instruction (max 16000 characters) and output (max 8000 characters)", role.Name)
+		}
+		allowedTools := map[string]bool{}
+		if role.Executor == "general" {
+			allowedTools["read_material"] = true
+			allowedTools["read_attachment"] = true
+		}
+		if role.Executor == "sandbox" {
+			// Sandbox roles are dormant while the optional backend is disabled.
+			// Keep validating their role shape, but don't make base roles depend
+			// on an image or a local BoxLite installation they cannot use.
+			if environment.Enabled && !sandbox.IsPinnedImage(environment.Image) {
+				return fmt.Errorf("subagents.roles[%s].executor sandbox requires sandbox.image pinned to a sha256 digest", role.Name)
+			}
+		}
+		seenTools := map[string]bool{}
+		for _, name := range role.Tools {
+			if !allowedTools[name] || seenTools[name] {
+				return fmt.Errorf("subagents.roles[%s].tools contains an unsupported or duplicate tool %q", role.Name, name)
+			}
+			seenTools[name] = true
+		}
+	}
+	return nil
+}
+
+func validRoleName(name string) bool {
+	if len(name) < 1 || len(name) > 64 || name[0] < 'a' || name[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		c := name[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
+			return false
+		}
+	}
+	return true
 }
 
 func validateArchiveEndpoint(endpoint string) error {

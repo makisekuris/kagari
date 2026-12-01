@@ -3,6 +3,7 @@ package personal
 import (
 	"encoding/json"
 	"fmt"
+	"kagari/internal/factdir"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -126,5 +127,13 @@ func TestBoundedTaskResultDropsWholeAttachmentsWithMarker(t *testing.T) {
 		if attachment.ID != result.Attachments[i].ID {
 			t.Fatalf("attachment ID was changed: %q", attachment.ID)
 		}
+	}
+}
+
+func TestBoundedTaskResultOmitsOversizedFactReceipts(t *testing.T) {
+	result := StageResult{Summary: "index saved", FactChanges: []factdir.Result{{Applied: []string{strings.Repeat("a", MaxTaskChars)}}}}
+	raw := boundedTaskResult(mustMarshal(t, result))
+	if !strings.Contains(raw, "index saved") || strings.Contains(raw, "fact_changes") || utf8.RuneCountInString(raw) > maxTaskRunes {
+		t.Fatal("oversized fact receipt was not omitted from result card")
 	}
 }

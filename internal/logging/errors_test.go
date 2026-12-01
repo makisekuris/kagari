@@ -1,6 +1,8 @@
 package logging
 
 import (
+	"kagari/internal/inputbudget"
+
 	"context"
 	"encoding/json"
 	"errors"
@@ -84,5 +86,13 @@ func TestErrorFieldsAreUsefulAndDoNotExposeRawErrors(t *testing.T) {
 func TestErrorFieldsNil(t *testing.T) {
 	if fields := ErrorFields(nil); fields != nil || ErrorReason(nil) != "" {
 		t.Fatalf("nil error diagnostics = %#v, reason %q", fields, ErrorReason(nil))
+	}
+}
+
+func TestWrappedInputLimitKeepsSafeRunFailureReason(t *testing.T) {
+	cause := &inputbudget.ContextLimitError{Kind: inputbudget.ErrorHistoryExceedsLimit, Estimate: inputbudget.Estimate{CountBasis: inputbudget.CountBasis, TotalBytes: 92000}, Limit: 91750}
+	err := fmt.Errorf("stage failed: %w", cause)
+	if ErrorReason(err) != cause.Error() || ErrorFields(err)[1].String != "history_exceeds_limit" {
+		t.Fatalf("lost context limit: %s", ErrorReason(err))
 	}
 }

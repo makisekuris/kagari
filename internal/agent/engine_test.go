@@ -526,6 +526,50 @@ func TestPersonaIsFrozenAtEngineConstruction(t *testing.T) {
 	}
 }
 
+func TestReviewedStageFinishesBeforeAnotherModelCall(t *testing.T) {
+	const target = "https://example.org/source"
+	var calls atomic.Int32
+	var recorded atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			writeResponse(w, 1, responseTool("read_url", target, "read"))
+			return
+		}
+		t.Error("model called after the completion condition was met")
+		http.Error(w, "unexpected request", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	engine, err := New(t.Context(), engineConfig(t, server.URL), func(_ context.Context, url string) (domain.Source, error) {
+		return domain.Source{URL: url, Status: "ok", Content: "source"}, nil
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.StageCompletion = func(context.Context) (string, error) {
+		if recorded.Load() {
+			return "reviewed files", nil
+		}
+		return "", nil
+	}
+	submission := domain.Submission{Text: "finish reviewed files"}
+	result, err := engine.RunTaskStage(t.Context(), submission, func(ctx context.Context, key string, src domain.Source) (domain.SourceRef, error) {
+		recorded.Store(true)
+		return memorySourceRecorder(ctx, key, src)
+	})
+	if err != nil || result.Body != "reviewed files" || calls.Load() != 1 || len(result.SourceRefs) != 1 {
+		t.Fatalf("stage after final tool: body=%q calls=%d sources=%d err=%v", result.Body, calls.Load(), len(result.SourceRefs), err)
+	}
+	// On restart the same evidence can already exist before the first model call.
+	if _, err := engine.RunTaskStage(t.Context(), submission, memorySourceRecorder); err != nil || calls.Load() != 1 {
+		t.Fatalf("resumed stage: calls=%d err=%v", calls.Load(), err)
+	}
+	checkErr := errors.New("cannot read pinned files")
+	engine.StageCompletion = func(context.Context) (string, error) { return "", checkErr }
+	if _, err := engine.RunTaskStage(t.Context(), submission, memorySourceRecorder); !errors.Is(err, checkErr) {
+		t.Fatalf("completion read failure: %v", err)
+	}
+}
+
 func TestBlankTaskStageResponseFailsSafely(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		writeResponse(w, 1, responseText("  \n "))

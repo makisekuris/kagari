@@ -2,7 +2,10 @@ package config
 
 import "time"
 
+const DefaultModelMaxConcurrentRequests = 4
+
 type Config struct {
+	ConfigFile      string `mapstructure:"-"` // Loaded YAML path, used to separate credentials from the fact root.
 	Model           Model  `mapstructure:"model"`
 	MultimodalModel *Model `mapstructure:"multimodal_model"`
 	Storage         struct {
@@ -12,6 +15,8 @@ type Config struct {
 	Reader      Reader   `mapstructure:"reader"`
 	Browser     Browser  `mapstructure:"browser"`
 	Agent       Agent    `mapstructure:"agent"`
+	Sandbox     Sandbox  `mapstructure:"sandbox"`
+	Subagents   Subagent `mapstructure:"subagents"`
 	Archive     Archive  `mapstructure:"archive"`
 	Personal    Personal `mapstructure:"personal"`
 	Logging     Logging  `mapstructure:"logging"`
@@ -20,13 +25,21 @@ type Config struct {
 }
 
 type Model struct {
-	BaseURL         string        `mapstructure:"base_url"`
-	APIKey          string        `mapstructure:"api_key"`
-	APIType         ModelAPIType  `mapstructure:"apiType"`
-	Name            string        `mapstructure:"name"`
-	ContextWindow   int64         `mapstructure:"context_window"`
-	Timeout         time.Duration `mapstructure:"timeout"`
-	MaxOutputTokens int           `mapstructure:"max_output_tokens"`
+	BaseURL               string        `mapstructure:"base_url"`
+	APIKey                string        `mapstructure:"api_key"`
+	APIType               ModelAPIType  `mapstructure:"apiType"`
+	Name                  string        `mapstructure:"name"`
+	ContextWindow         int64         `mapstructure:"context_window"`
+	MaxConcurrentRequests int           `mapstructure:"max_concurrent_requests"`
+	Timeout               time.Duration `mapstructure:"timeout"`
+	MaxOutputTokens       int           `mapstructure:"max_output_tokens"`
+}
+
+func (m Model) EffectiveMaxConcurrentRequests() int {
+	if m.MaxConcurrentRequests == 0 {
+		return DefaultModelMaxConcurrentRequests
+	}
+	return m.MaxConcurrentRequests
 }
 
 type ModelAPIType string
@@ -77,6 +90,22 @@ type Agent struct {
 	Streaming     bool          `mapstructure:"streaming"`
 }
 
+// Subagent contains named roles that reuse the configured model endpoints and
+// registered execution modes. An omitted role list selects the built-in roles.
+type Subagent struct {
+	Roles []SubagentRole `mapstructure:"roles"`
+}
+
+// SubagentRole configures one named use of an existing subagent executor.
+type SubagentRole struct {
+	Name        string   `mapstructure:"name"`
+	Executor    string   `mapstructure:"executor"`
+	Model       string   `mapstructure:"model"`
+	Tools       []string `mapstructure:"tools"`
+	Instruction string   `mapstructure:"instruction"`
+	Output      string   `mapstructure:"output"`
+}
+
 type Logging struct {
 	Directory     string `mapstructure:"directory"`
 	RotateMiB     int64  `mapstructure:"rotate_mib"`
@@ -91,4 +120,18 @@ type Archive struct {
 	Region          string `mapstructure:"region"`
 	AccessKeyID     string `mapstructure:"access_key_id"`
 	SecretAccessKey string `mapstructure:"secret_access_key"`
+}
+
+type Sandbox struct {
+	Enabled        bool          `mapstructure:"enabled"`
+	Binary         string        `mapstructure:"binary"`
+	Image          string        `mapstructure:"image"`
+	FactRoot       string        `mapstructure:"fact_root"`
+	CPUs           int           `mapstructure:"cpus"`
+	MemoryMiB      int           `mapstructure:"memory_mib"`
+	DiskGB         int           `mapstructure:"disk_gb"`
+	MaxProcesses   int           `mapstructure:"max_processes"`
+	OutputBytes    int           `mapstructure:"output_bytes"`
+	CommandTimeout time.Duration `mapstructure:"command_timeout"`
+	CleanupTimeout time.Duration `mapstructure:"cleanup_timeout"`
 }

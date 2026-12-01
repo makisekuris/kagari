@@ -11,11 +11,15 @@ import (
 
 	"kagari/internal/config"
 	"kagari/internal/reader"
+	"kagari/internal/sandbox"
 
 	"go.uber.org/zap"
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == sandbox.SupervisorCommand {
+		os.Exit(sandbox.Supervise(os.Args[2:]))
+	}
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "kagari:", err)
 		os.Exit(1)

@@ -14,6 +14,7 @@ import (
 	"kagari/internal/browser"
 	"kagari/internal/channel"
 	"kagari/internal/domain"
+	"kagari/internal/factdir"
 	"kagari/internal/logging"
 	"kagari/internal/personal"
 	"kagari/internal/personal/agentctx"
@@ -27,8 +28,10 @@ const (
 
 // readingExecutor runs one bounded task stage with attachment tools.
 type executorContext struct {
-	ledger   *agentctx.ReadLedger
-	readFile func(context.Context, string, textpage.Request) (textpage.Page, error)
+	ledger        *agentctx.ReadLedger
+	readFile      func(context.Context, string, textpage.Request) (textpage.Page, error)
+	sandbox       *stageSandbox
+	addAttachment func(string)
 }
 
 func readingExecutor(engine *agent.Engine, store Repository, executor ...*executorContext) personal.ExecuteFunc {
@@ -45,6 +48,16 @@ func readingExecutor(engine *agent.Engine, store Repository, executor ...*execut
 		input, err := personal.DecodeTaskInput(run.Input)
 		if err != nil {
 			return personal.StageResult{Summary: "Task stage input could not be read."}, err
+		}
+		var job *stageSandbox
+		if len(executor) > 0 {
+			job = executor[0].sandbox
+		}
+		if input.FactScope != nil {
+			if job == nil || job.options.Facts == nil || input.FactRootID == "" || job.options.Facts.Identity() != input.FactRootID {
+				return personal.StageResult{Summary: "Task stage could not start because its authorized fact directory is unavailable."}, errors.New("personal: the authorized fact directory is unavailable or its identity has changed")
+			}
+			job.factRun = &factdir.Run{TaskID: run.TaskID, RunID: run.ID, Revision: run.Revision}
 		}
 		guard := func(toolCtx context.Context) error { return checkTaskRun(toolCtx, store, run) }
 		boundedModel, err := agentctx.ModelWithSchema(engine.Model, nil)
@@ -93,11 +106,31 @@ func readingExecutor(engine *agent.Engine, store Repository, executor ...*execut
 			ledger = executor[0].ledger
 			readFile = executor[0].readFile
 		}
-		fileTools, err := agentctx.AttachmentTools(store, allowed, func(file channel.Attachment) { created = append(created, file) }, guard, func(id string, page textpage.Page) { ledger.Observe("attachment", id, page) })
+		register := func(file channel.Attachment) {
+			created = append(created, file)
+			if len(executor) > 0 && executor[0].addAttachment != nil {
+				executor[0].addAttachment(file.ID)
+			}
+		}
+		fileTools, err := agentctx.AttachmentTools(store, allowed, register, guard, func(id string, page textpage.Page) { ledger.Observe("attachment", id, page) })
 		if err != nil {
 			return personal.StageResult{}, err
 		}
 		stageEngine.AdditionalTools = append(append(stageEngine.AdditionalTools[:0:0], stageEngine.AdditionalTools...), fileTools...)
+		if job != nil {
+			sandboxTools, err := job.tools(store, allowed, register)
+			if err != nil {
+				return personal.StageResult{}, err
+			}
+			stageEngine.AdditionalTools = append(stageEngine.AdditionalTools, sandboxTools...)
+			if job.factRun != nil {
+				tools, err := factTools(job.options.Facts, *input.FactScope, run, job.session, job.guard)
+				if err != nil {
+					return personal.StageResult{}, err
+				}
+				stageEngine.AdditionalTools = append(stageEngine.AdditionalTools, tools...)
+			}
+		}
 		if engine.MultimodalModel != nil && len(allowed) > 0 {
 			imageTool, err := agentctx.ImageAnalysisTool(store, engine.MultimodalModel, allowed, guard)
 			if err != nil {

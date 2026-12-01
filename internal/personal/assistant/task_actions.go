@@ -3,6 +3,7 @@ package assistant
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 )
 
@@ -155,14 +156,14 @@ func taskActionCorrectionMatches(failed, succeeded any) bool {
 			return false
 		}
 		return (strings.TrimSpace(old.Title) != "" && old.Title == current.Title || strings.TrimSpace(old.Goal) != "" && old.Goal == current.Goal || strings.TrimSpace(old.Context) != "" && old.Context == current.Context) &&
-			old.Context == current.Context && sameStringSlice(old.Attachments, current.Attachments) && sameInt64Slice(old.SourceRunIDs, current.SourceRunIDs) && sameStringSlice(old.MemoryRefs, current.MemoryRefs)
+			old.Context == current.Context && reflect.DeepEqual(old.Jobs, current.Jobs) && reflect.DeepEqual(old.FactScope, current.FactScope) && sameStringSlice(old.Attachments, current.Attachments) && sameInt64Slice(old.SourceRunIDs, current.SourceRunIDs) && sameStringSlice(old.MemoryRefs, current.MemoryRefs)
 	case reviseTaskArgs:
 		current, ok := succeeded.(reviseTaskArgs)
-		return ok && old.TaskID == current.TaskID && (old.Goal == current.Goal || missingRequiredValue(old.Goal, current.Goal)) && old.Context == current.Context &&
+		return ok && old.TaskID == current.TaskID && (old.Goal == current.Goal || missingRequiredValue(old.Goal, current.Goal)) && old.Context == current.Context && reflect.DeepEqual(old.FactScope, current.FactScope) &&
 			sameStringSlice(old.Attachments, current.Attachments) && sameInt64Slice(old.SourceRunIDs, current.SourceRunIDs) && sameStringSlice(old.MemoryRefs, current.MemoryRefs)
 	case continueTaskArgs:
 		current, ok := succeeded.(continueTaskArgs)
-		return ok && old.TaskID == current.TaskID && (old.Step == current.Step || missingRequiredValue(old.Step, current.Step)) && old.ExtendBudget == current.ExtendBudget
+		return ok && old.TaskID == current.TaskID && (old.Step == current.Step || missingRequiredValue(old.Step, current.Step)) && old.ExtendBudget == current.ExtendBudget && reflect.DeepEqual(old.Jobs, current.Jobs)
 	default:
 		return false
 	}

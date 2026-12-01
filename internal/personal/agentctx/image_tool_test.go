@@ -87,6 +87,21 @@ func TestImageAnalysisToolUsesSelectedImageAndIsolatesCallbacks(t *testing.T) {
 	}
 }
 
+func TestAnalyzeImageReturnsCompleteObservationBeforeToolResponseClipping(t *testing.T) {
+	files := newImageFiles(tinyPNG(t), "image/png")
+	want := strings.Repeat("35th row remains available\n", 300)
+	vision := &imageModelStub{generate: func(context.Context, []*schema.AgenticMessage, ...model.Option) (*schema.AgenticMessage, error) {
+		return imageTextResponse(want), nil
+	}}
+	got, err := AnalyzeImage(context.Background(), files, vision, files.meta.ID, "transcribe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("AnalyzeImage returned %d runes, want full %d-rune observation", len([]rune(got)), len([]rune(want)))
+	}
+}
+
 func TestImageAnalysisToolPreflightsSelectionAndImageData(t *testing.T) {
 	pngData := tinyPNG(t)
 	oversized := newImageFiles(nil, "image/png")

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,10 +25,13 @@ type Response struct {
 }
 
 type ResponsesFixture struct {
+	mu        sync.Mutex
 	T         *testing.T
 	Responses []Response
-	Requests  []map[string]any
-	index     int
+	// Respond can construct a reply using IDs generated at runtime.
+	Respond  func(map[string]any, int) Response
+	Requests []map[string]any
+	index    int
 }
 
 func (f *ResponsesFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -37,13 +41,20 @@ func (f *ResponsesFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.Requests = append(f.Requests, request)
-	if f.index >= len(f.Responses) {
+	if f.Respond == nil && f.index >= len(f.Responses) {
 		f.T.Errorf("unexpected Responses request %d", f.index+1)
 		http.Error(w, "no fixture response", http.StatusInternalServerError)
 		return
 	}
-	response := f.Responses[f.index]
+	var response Response
+	if f.Respond != nil {
+		response = f.Respond(request, f.index)
+	} else {
+		response = f.Responses[f.index]
+	}
 	f.index++
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{

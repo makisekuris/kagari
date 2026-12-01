@@ -55,6 +55,20 @@ func TestTaskReadsSelectedFileAndProducesCandidate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	toolNames := make(map[string]bool)
+	for _, raw := range fixture.Requests[0]["tools"].([]any) {
+		toolNames[raw.(map[string]any)["name"].(string)] = true
+	}
+	for _, name := range []string{"ls", "read_file", "write_file", "edit_file", "read_attachment", "write_attachment"} {
+		if !toolNames[name] {
+			t.Errorf("ordinary task is missing %q", name)
+		}
+	}
+	for _, name := range []string{"run_command", "write_sandbox_file", "import_attachment", "export_attachment"} {
+		if toolNames[name] {
+			t.Errorf("sandbox-disabled task exposes %q", name)
+		}
+	}
 	if len(result.Attachments) != 1 {
 		t.Fatalf("missing candidate: %+v", result)
 	}

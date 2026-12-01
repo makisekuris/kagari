@@ -34,14 +34,16 @@ type Persona interface {
 
 // Engine 共享模型与读取能力；每个任务阶段创建独立阅读会话，读取计数和来源不会跨阶段共用。
 type Engine struct {
-	Model                 model.AgenticModel
-	MultimodalModel       model.AgenticModel
-	Config                config.Config
-	Profile               string
-	Read                  func(context.Context, string) (domain.Source, error)
-	OpenBrowser           func(context.Context) (browser.Browse, func(), error)
-	AdditionalTools       []tool.BaseTool
-	Handlers              []adk.TypedChatModelAgentMiddleware[*schema.AgenticMessage]
+	Model           model.AgenticModel
+	MultimodalModel model.AgenticModel
+	Config          config.Config
+	Profile         string
+	Read            func(context.Context, string) (domain.Source, error)
+	OpenBrowser     func(context.Context) (browser.Browse, func(), error)
+	AdditionalTools []tool.BaseTool
+	Handlers        []adk.TypedChatModelAgentMiddleware[*schema.AgenticMessage]
+	// StageCompletion returns a nonempty summary when durable stage evidence is complete.
+	StageCompletion       func(context.Context) (string, error)
 	AdditionalInstruction string
 	OnSourcePage          func(domain.SourceRef, textpage.Page)
 	Log                   *zap.Logger
@@ -225,9 +227,13 @@ func (e *Engine) RunTaskStage(ctx context.Context, s domain.Submission, record R
 	instruction := e.taskPrompt()
 	name, description := "task_executor", "推进冻结目标的一个后台阶段并简要报告结果"
 
+	handlers := e.Handlers
+	if e.StageCompletion != nil {
+		handlers = append([]adk.TypedChatModelAgentMiddleware[*schema.AgenticMessage]{&stageCompletionCheck{check: e.StageCompletion}}, handlers...)
+	}
 	a, err := adk.NewTypedChatModelAgent(stageCtx, &adk.TypedChatModelAgentConfig[*schema.AgenticMessage]{
 		Name: name, Description: description, Instruction: instruction, Model: boundedModel, MaxIterations: e.Config.Agent.MaxIterations,
-		ToolsConfig: adk.ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{Tools: tools, ExecuteSequentially: true}}, Handlers: e.Handlers,
+		ToolsConfig: adk.ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{Tools: tools, ExecuteSequentially: true}}, Handlers: handlers,
 	})
 	if err != nil {
 		return result, err
@@ -254,6 +260,12 @@ func (e *Engine) RunTaskStage(ctx context.Context, s domain.Submission, record R
 	rawOutput, result.Usage, usageReported, err = e.consumeEvents(it, e.Config.Agent.MaxIterations)
 	if session.fatalErr != nil {
 		return result, session.fatalErr
+	}
+	var completed *stageCompleted
+	if errors.As(err, &completed) {
+		stage = "review_completed"
+		result.Body = completed.summary
+		return result, nil
 	}
 	if err != nil {
 		return result, err

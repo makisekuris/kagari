@@ -477,6 +477,12 @@ func (r *Runtime) context(ctx context.Context, event personal.Event) (personal.T
 		if err != nil {
 			return input, err
 		}
+		if event.Kind == personal.EventTask && input.CurrentRun != nil {
+			input.PlannedFiles, err = r.Store.PlannedFileStatuses(ctx, event.TaskID, input.CurrentRun.Revision)
+			if err != nil {
+				return input, err
+			}
+		}
 	}
 	if event.TaskID != 0 {
 		found := false

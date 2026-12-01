@@ -32,12 +32,19 @@ func WithJSONSchema(name string, schema map[string]any) model.Option {
 
 // New constructs the configured provider while preserving the shared AgenticModel contract.
 func New(ctx context.Context, cfg config.Model) (model.AgenticModel, error) {
+	if cfg.MaxConcurrentRequests < 0 || cfg.MaxConcurrentRequests > 128 {
+		return nil, errors.New("modelprovider: max_concurrent_requests must be between 1 and 128")
+	}
+	httpClient, err := endpointHTTPClient(cfg)
+	if err != nil {
+		return nil, err
+	}
 	switch cfg.EffectiveAPIType() {
 	case config.ModelAPIResponses:
 		zero, no := 0, false
 		m, err := agenticopenai.NewResponsesModel(ctx, &agenticopenai.ResponsesConfig{
 			BaseURL: cfg.BaseURL, APIKey: cfg.APIKey, Model: cfg.Name,
-			Timeout: &cfg.Timeout, MaxTokens: &cfg.MaxOutputTokens, MaxRetries: &zero,
+			Timeout: &cfg.Timeout, HTTPClient: httpClient, MaxTokens: &cfg.MaxOutputTokens, MaxRetries: &zero,
 			Store: &no, ParallelToolCalls: &no,
 		})
 		if err != nil {
@@ -48,7 +55,7 @@ func New(ctx context.Context, cfg config.Model) (model.AgenticModel, error) {
 		maxTokens := cfg.MaxOutputTokens
 		m, err := agenticopenai.NewChatModel(ctx, &agenticopenai.ChatConfig{
 			BaseURL: cfg.BaseURL, APIKey: cfg.APIKey, Model: cfg.Name,
-			Timeout: cfg.Timeout, MaxCompletionTokens: &maxTokens,
+			Timeout: cfg.Timeout, HTTPClient: httpClient, MaxCompletionTokens: &maxTokens,
 		})
 		if err != nil {
 			return nil, err

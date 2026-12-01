@@ -10,7 +10,10 @@ import (
 	"github.com/cloudwego/eino/components/tool"
 	"go.uber.org/zap"
 
+	"kagari/internal/channel"
+	"kagari/internal/factdir"
 	"kagari/internal/personal"
+	"kagari/internal/personal/subagent"
 )
 
 type personalToolReply struct {
@@ -39,13 +42,40 @@ type memoryCurrentAnswerReply struct {
 }
 
 type createTaskArgs struct {
-	ActionID     string   `json:"action_id,omitempty" jsonschema:"description=Omit for a new operation. For corrections or retries of a failed operation reuse the returned action_id. Do not omit or change it; a different ID is a separate action and does not resolve the failure."`
-	SourceRunIDs []int64  `json:"source_run_ids,omitempty"`
-	MemoryRefs   []string `json:"memory_refs,omitempty"`
-	Title        string   `json:"title"`
-	Goal         string   `json:"goal"`
-	Context      string   `json:"context"`
-	Attachments  []string `json:"attachments,omitempty"`
+	FactScope    *factdir.Scope             `json:"fact_scope,omitempty" jsonschema:"description=Explicit paths for read/create/replace/delete authorized in the owner request. Directory subtree paths end in /. Only for the configured fact directory."`
+	FileDelivery *personal.FileDeliveryPlan `json:"file_delivery,omitempty" jsonschema:"description=For attachment or sandbox work, explicitly decide whether to deliver files: use {files:[]} when none should be delivered; otherwise list every user-facing file in delivery order. For files that share one processed input, name its shared producer and filename; every listed file's job must directly consume that artifact and must not also read the original attachment. Keep internal artifacts out of files."`
+	Jobs         []subagent.JobSpec         `json:"jobs,omitempty" jsonschema:"description=Optional first batch of jobs using the available subagent definitions; omit when no subagent work is needed."`
+	ActionID     string                     `json:"action_id,omitempty" jsonschema:"description=Omit for a new operation. For corrections or retries of a failed operation reuse the returned action_id. Do not omit or change it; a different ID is a separate action and does not resolve the failure."`
+	SourceRunIDs []int64                    `json:"source_run_ids,omitempty"`
+	MemoryRefs   []string                   `json:"memory_refs,omitempty"`
+	Title        string                     `json:"title"`
+	Goal         string                     `json:"goal"`
+	Context      string                     `json:"context"`
+	Attachments  []string                   `json:"attachments,omitempty" jsonschema:"description=Selected attachment IDs. When omitted, the task selects only attachments on this user message explicitly referenced by first-batch job inputs."`
+}
+
+// An explicit selection (including an empty list) bounds every child. When
+// omitted, a job can select an attachment directly from the creating event.
+func (a createTaskArgs) selectedAttachmentIDs(current []channel.Attachment) []string {
+	if a.Attachments != nil {
+		return a.Attachments
+	}
+	referenced := make(map[string]bool)
+	for _, job := range a.Jobs {
+		for _, input := range job.Inputs {
+			if input.Kind == subagent.InputAttachment {
+				referenced[input.ID] = true
+			}
+		}
+	}
+	var ids []string
+	for _, file := range current {
+		if referenced[file.ID] {
+			ids = append(ids, file.ID)
+			delete(referenced, file.ID)
+		}
+	}
+	return ids
 }
 
 type taskArgs struct {
@@ -53,14 +83,17 @@ type taskArgs struct {
 }
 
 type reviseTaskArgs struct {
-	ActionID         string   `json:"action_id,omitempty" jsonschema:"description=Omit for a new operation. For corrections or retries of a failed operation reuse the returned action_id. Do not omit or change it; a different ID is a separate action and does not resolve the failure."`
-	SourceRunIDs     []int64  `json:"source_run_ids,omitempty"`
-	MemoryRefs       []string `json:"memory_refs,omitempty"`
-	TaskID           int64    `json:"task_id"`
-	ExpectedRevision int64    `json:"expected_revision"`
-	Goal             string   `json:"goal"`
-	Context          string   `json:"context"`
-	Attachments      []string `json:"attachments,omitempty"`
+	FactScope        *factdir.Scope             `json:"fact_scope,omitempty" jsonschema:"description=Explicit paths for read/create/replace/delete authorized in the owner request. Directory subtree paths end in /. Only for the configured fact directory."`
+	FileDelivery     *personal.FileDeliveryPlan `json:"file_delivery,omitempty" jsonschema:"description=For attachment or sandbox work, explicitly decide whether to deliver files: use {files:[]} when none should be delivered; otherwise list every user-facing file in delivery order. For files that share one processed input, name its shared producer and filename; every listed file's job must directly consume that artifact and must not also read the original attachment. Keep internal artifacts out of files."`
+	Jobs             []subagent.JobSpec         `json:"jobs,omitempty" jsonschema:"description=Optional first batch of jobs using the available subagent definitions; omit when no subagent work is needed."`
+	ActionID         string                     `json:"action_id,omitempty" jsonschema:"description=Omit for a new operation. For corrections or retries of a failed operation reuse the returned action_id. Do not omit or change it; a different ID is a separate action and does not resolve the failure."`
+	SourceRunIDs     []int64                    `json:"source_run_ids,omitempty"`
+	MemoryRefs       []string                   `json:"memory_refs,omitempty"`
+	TaskID           int64                      `json:"task_id"`
+	ExpectedRevision int64                      `json:"expected_revision"`
+	Goal             string                     `json:"goal"`
+	Context          string                     `json:"context"`
+	Attachments      []string                   `json:"attachments,omitempty"`
 }
 
 type cancelTaskArgs struct {
@@ -69,11 +102,12 @@ type cancelTaskArgs struct {
 }
 
 type continueTaskArgs struct {
-	ActionID         string `json:"action_id,omitempty" jsonschema:"description=Omit for a new operation. For corrections or retries of a failed operation reuse the returned action_id. Do not omit or change it; a different ID is a separate action and does not resolve the failure."`
-	TaskID           int64  `json:"task_id"`
-	ExpectedRevision int64  `json:"expected_revision"`
-	Step             string `json:"step"`
-	ExtendBudget     bool   `json:"extend_budget"`
+	Jobs             []subagent.JobSpec `json:"jobs,omitempty" jsonschema:"description=Optional first batch of jobs using the available subagent definitions; omit when no subagent work is needed."`
+	ActionID         string             `json:"action_id,omitempty" jsonschema:"description=Omit for a new operation. For corrections or retries of a failed operation reuse the returned action_id. Do not omit or change it; a different ID is a separate action and does not resolve the failure."`
+	TaskID           int64              `json:"task_id"`
+	ExpectedRevision int64              `json:"expected_revision"`
+	Step             string             `json:"step"`
+	ExtendBudget     bool               `json:"extend_budget"`
 }
 
 type settleTaskArgs struct {
@@ -122,6 +156,9 @@ type memoryHistoryArgs struct {
 // personalTools carries request scope and the in-memory action ledger shared by
 // the task, memory, schedule, reply, and attachment tool groups.
 type personalTools struct {
+	factRootID            string
+	sandboxEnabled        bool
+	delegations           *Delegations
 	timezone              string
 	scheduleIDs           map[int64]struct{}
 	scheduleChanged       bool

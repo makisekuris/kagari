@@ -16,6 +16,7 @@ attachments-*/
 *.db-wal
 *.db-journal
 *.workspaces/
+*.sandboxes/
 *.log
 kagari-*.jsonl
 

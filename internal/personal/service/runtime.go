@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"sync"
 	"time"
@@ -115,7 +116,9 @@ func onlyCancellationError(err, cancellation error) bool {
 	if err == nil || cancellation == nil {
 		return false
 	}
-	if err == cancellation {
+	// database/sql rolls back a transaction when its context ends. If rollback
+	// wins the race with Commit, the worker observes ErrTxDone at shutdown.
+	if err == cancellation || err == sql.ErrTxDone {
 		return true
 	}
 	// Cancelling a context during an active SQLite statement may surface the

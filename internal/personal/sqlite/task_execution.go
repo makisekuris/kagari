@@ -173,6 +173,9 @@ func (s *Store) FinishStage(ctx context.Context, runID int64, result personal.St
 // Run.Result retains full stage data and material references; the handoff is bounded.
 func stageCheckpoint(runID int64, result personal.StageResult) string {
 	result.Attachments = nil
+	result.FactChanges = nil // Full receipts are in the run result and fact journal.
+	// The full delegation archive is immutable in Run.Result; keep this checkpoint bounded.
+	result.Delegations = nil
 	// Progress and input processing have their own durable handoff; do not duplicate them here.
 	result.Progress = nil
 	result.AppliedInputIDs = nil

@@ -16,6 +16,7 @@ import (
 
 	"kagari/internal/channel"
 	"kagari/internal/personal"
+	"kagari/internal/personal/subagent"
 )
 
 // Task creation and revision transitions.
@@ -291,10 +292,14 @@ func (s *Store) CancelTask(ctx context.Context, eventID, taskID, expectedRevisio
 }
 
 func (s *Store) ContinueTask(ctx context.Context, eventID int64, key string, taskID, expectedRevision int64, step string, extendBudget bool) (personal.Task, personal.Run, error) {
+	return s.ContinueTaskWithJobs(ctx, eventID, key, taskID, expectedRevision, step, extendBudget, nil)
+}
+
+func (s *Store) ContinueTaskWithJobs(ctx context.Context, eventID int64, key string, taskID, expectedRevision int64, step string, extendBudget bool, jobs []subagent.Job) (personal.Task, personal.Run, error) {
 	if !requestKeyValid(key) || taskID <= 0 || expectedRevision <= 0 || strings.TrimSpace(step) == "" || utf8.RuneCountInString(step) > personal.MaxTaskChars {
 		return personal.Task{}, personal.Run{}, errors.New("personal: request key, task ID, revision and bounded step are required")
 	}
-	payload, err := encodeRequest(requestPayload{TaskID: taskID, Revision: expectedRevision, Step: step, ExtendBudget: extendBudget})
+	payload, err := encodeRequest(requestPayload{TaskID: taskID, Revision: expectedRevision, Step: step, ExtendBudget: extendBudget, Input: personal.TaskInput{Jobs: jobs}})
 	if err != nil {
 		return personal.Task{}, personal.Run{}, err
 	}
@@ -373,14 +378,37 @@ func (s *Store) ContinueTask(ctx context.Context, eventID int64, key string, tas
 	if err != nil {
 		return personal.Task{}, personal.Run{}, err
 	}
-	input := personal.TaskInput{Goal: task.Goal, Context: task.Context, Step: step, Previous: previous,
+	var priorScope, rootID, priorFileDelivery sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT json_extract(input,'$.fact_scope'),json_extract(input,'$.fact_root_id'),json_extract(input,'$.file_delivery') FROM personal_runs WHERE task_id=? AND revision=? AND kind='task' ORDER BY id DESC LIMIT 1`, taskID, task.Revision).Scan(&priorScope, &rootID, &priorFileDelivery); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return personal.Task{}, personal.Run{}, err
+	}
+	input := personal.TaskInput{Jobs: jobs, Goal: task.Goal, Context: task.Context, Step: step, Previous: previous,
 		Attachments: mergeAttachments(task.Attachments, stageAttachments)}
+	if priorScope.Valid {
+		input.FactRootID = rootID.String
+		if err := json.Unmarshal([]byte(priorScope.String), &input.FactScope); err != nil {
+			return personal.Task{}, personal.Run{}, fmt.Errorf("decode previous task file scope: %w", err)
+		}
+	}
+	if priorFileDelivery.Valid {
+		if err := json.Unmarshal([]byte(priorFileDelivery.String), &input.FileDelivery); err != nil {
+			return personal.Task{}, personal.Run{}, fmt.Errorf("decode previous task file delivery plan: %w", err)
+		}
+		if input.FileDelivery != nil {
+			if err := input.FileDelivery.Validate(); err != nil {
+				return personal.Task{}, personal.Run{}, fmt.Errorf("validate previous task file delivery plan: %w", err)
+			}
+		}
+	}
 	if err := s.refreshAttachments(ctx, tx, input.Attachments); err != nil {
 		return personal.Task{}, personal.Run{}, err
 	}
+	fileDelivery := input.FileDelivery
+	input.FileDelivery = nil // The frozen plan references the first batch, not continuation jobs.
 	if err := validateTaskInput(task.Title, input); err != nil {
 		return personal.Task{}, personal.Run{}, err
 	}
+	input.FileDelivery = fileDelivery
 	now := time.Now().UTC()
 	if _, err := tx.ExecContext(ctx, `UPDATE personal_runs SET status='cancelled' WHERE task_id=? AND status='queued'`, taskID); err != nil {
 		return personal.Task{}, personal.Run{}, err
@@ -497,11 +525,28 @@ func (s *Store) SettleTask(ctx context.Context, eventID, taskID, expectedRevisio
 	}
 	now := time.Now().UTC()
 	for _, id := range settlement.Delivery.Attachments {
-		if _, err := s.validateStoredAttachment(ctx, tx, id); err != nil {
+		file, err := s.validateStoredAttachment(ctx, tx, id)
+		if err != nil {
 			return personal.Task{}, err
+		}
+		// Planned outputs have their own receipt-backed delivery. A new attachment
+		// ID for the same logical file must not send it again at settlement.
+		var planned bool
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+			SELECT 1 FROM personal_runs r, json_each(r.input,'$.file_delivery.files') f
+			WHERE r.task_id=? AND r.revision=? AND json_extract(f.value,'$.name')=?
+		)`, taskID, expectedRevision, file.Name).Scan(&planned)
+		if err != nil {
+			return personal.Task{}, err
+		}
+		if planned {
+			return personal.Task{}, fmt.Errorf("personal: %q is already managed by the file delivery plan; omit it from settlement attachments", file.Name)
 		}
 	}
 	if settlement.Status == personal.TaskCompleted {
+		if err := requireFileDeliveryReceiptsTx(ctx, tx, *task); err != nil {
+			return personal.Task{}, err
+		}
 		if err := validateTaskInputsSettledTx(ctx, tx, taskID); err != nil {
 			return personal.Task{}, err
 		}

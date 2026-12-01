@@ -58,11 +58,16 @@ func (s *Store) CanDeferReply(ctx context.Context, eventID int64) (bool, error) 
 		return true, nil
 	}
 	var allowed bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(
+	err := s.db.QueryRowContext(ctx, `SELECT (EXISTS(
 			SELECT 1 FROM personal_requests r JOIN personal_tasks t ON t.id=r.task_id
 			WHERE r.event_id=? AND r.operation IN ('create_task','revise_task','continue_task','add_task_input')
 			AND r.task_id IS NOT NULL AND r.run_id IS NOT NULL
-		) AND NOT EXISTS(
+		) OR EXISTS(
+			SELECT 1 FROM personal_delegation_preview_requests p
+			JOIN personal_tasks t ON t.id=p.task_id JOIN personal_runs r ON r.id=p.run_id
+			WHERE p.event_id=? AND p.status='pending' AND t.revision=p.revision
+			AND t.status IN ('queued','running','awaiting_review') AND r.status IN ('queued','running')
+		)) AND NOT EXISTS(
 			SELECT 1 FROM personal_requests r
 			WHERE r.event_id=? AND (r.memory_history_id IS NOT NULL OR r.schedule_id IS NOT NULL)
 		) AND NOT EXISTS(
@@ -70,7 +75,12 @@ func (s *Store) CanDeferReply(ctx context.Context, eventID int64) (bool, error) 
 			WHERE r.event_id=? AND r.operation IN ('create_task','revise_task','continue_task','add_task_input')
 			AND r.task_id IS NOT NULL AND r.run_id IS NOT NULL
 			AND t.status NOT IN ('queued','running','awaiting_review')
-		)`, eventID, eventID, eventID).Scan(&allowed)
+		) AND NOT EXISTS(
+			SELECT 1 FROM personal_delegation_preview_requests p
+			JOIN personal_tasks t ON t.id=p.task_id JOIN personal_runs r ON r.id=p.run_id
+			WHERE p.event_id=? AND p.status='pending'
+			AND (t.revision<>p.revision OR t.status NOT IN ('queued','running','awaiting_review') OR r.status NOT IN ('queued','running'))
+		)`, eventID, eventID, eventID, eventID, eventID).Scan(&allowed)
 	return allowed, err
 }
 

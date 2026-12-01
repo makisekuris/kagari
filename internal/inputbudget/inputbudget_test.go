@@ -211,7 +211,7 @@ func TestAgenticHandlerDoesNotArchiveItsReplacementAgain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reduced, after, err := handler.reduceToolRounds(ctx, state, estimate)
+	reduced, after, err := handler.reduceToolRounds(ctx, state, estimate, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +221,7 @@ func TestAgenticHandlerDoesNotArchiveItsReplacementAgain(t *testing.T) {
 	if persisted != 1 {
 		t.Fatalf("archived a reference again: persistence calls=%d", persisted)
 	}
-	if _, _, err := handler.reduceToolRounds(ctx, &reduced, after); err != nil || persisted != 1 {
+	if _, _, err := handler.reduceToolRounds(ctx, &reduced, after, false); err != nil || persisted != 1 {
 		t.Fatalf("later pass re-archived the same reference: calls=%d err=%v", persisted, err)
 	}
 }
@@ -255,7 +255,7 @@ func TestAgenticHandlerDoesNotReduceDuplicateToolCallIDs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reduced, _, err := handler.reduceToolRounds(ctx, state, Estimate{TotalBytes: limits.Target + 1})
+	reduced, _, err := handler.reduceToolRounds(ctx, state, Estimate{TotalBytes: limits.Target + 1}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -430,3 +430,31 @@ func textContent(msg *schema.AgenticMessage) string {
 }
 
 func noOpSummaryValidator(context.Context, string) error { return nil }
+
+func TestSummaryFailureRecoversRecentReadableToolOutputAboveHardLimit(t *testing.T) {
+	limits, _ := NewLimits(10000, 2000)
+	base := &fakeAgenticModel{generateErr: errors.New("summary unavailable")}
+	persisted := false
+	h, err := NewAgenticHandler(context.Background(), HandlerConfig{Limits: limits, SummaryModel: base, ValidateSummary: noOpSummaryValidator,
+		PersistAndReplace: func(_ context.Context, r ToolRound) ([]*schema.AgenticMessage, error) {
+			if !r.Complete || len(r.ToolNames) != 1 || r.ToolNames[0] != "read_material" {
+				t.Fatalf("unexpected reduction: %+v", r)
+			}
+			persisted = true
+			return []*schema.AgenticMessage{r.Messages[0], toolResult("last", "read_material", "material m_1")}, nil
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, _, _ := h.BeforeAgent(context.Background(), &adk.ChatModelAgentContext{})
+	messages := []*schema.AgenticMessage{schema.SystemAgenticMessage("sys"), schema.UserAgenticMessage("request"), schema.UserAgenticMessage("earlier history"), assistantMessage("earlier answer", nil), toolCall("last", "read_material"), toolResult("last", "read_material", strings.Repeat("data", 2200))}
+	state := &adk.TypedChatModelAgentState[*schema.AgenticMessage]{Messages: messages}
+	_, got, err := h.BeforeModelRewriteState(ctx, state, &adk.TypedModelContext[*schema.AgenticMessage]{})
+	if err != nil || !persisted || base.generateCalls != 1 {
+		t.Fatalf("archive fallback: persisted=%v calls=%d err=%v", persisted, base.generateCalls, err)
+	}
+	estimate, err := h.estimate(got.Messages, nil, nil)
+	if err != nil || estimate.TotalBytes > limits.Hard || got.Messages[1] != messages[1] {
+		t.Fatalf("unexpected recovered input: %+v %v", estimate, err)
+	}
+}

@@ -200,7 +200,7 @@ func (h *AgenticHandler) BeforeModelRewriteState(ctx context.Context, state *adk
 	}
 	h.report(HandlerRecord{Phase: "assembled", Estimate: estimate})
 	if estimate.TotalBytes >= h.limits.SummarizeAt {
-		working, estimate, err = h.reduceToolRounds(ctx, &working, estimate)
+		working, estimate, err = h.reduceToolRounds(ctx, &working, estimate, false)
 		if err != nil {
 			return ctx, nil, err
 		}
@@ -216,8 +216,14 @@ func (h *AgenticHandler) BeforeModelRewriteState(ctx context.Context, state *adk
 					ctx, summaryState, summaryErr := h.summary.BeforeModelRewriteState(ctx, &working, mc)
 					if summaryErr != nil {
 						h.report(HandlerRecord{Phase: "summary_failed", Estimate: estimate, Error: summaryErr.Error()})
+						// Keep the latest round visible normally. If summarization fails
+						// above the hard limit, persist eligible complete recent outputs
+						// and retain their read-back references before the next call.
 						if estimate.TotalBytes > h.limits.Hard {
-							return ctx, nil, h.limitError(estimate, working.Messages)
+							working, estimate, err = h.reduceToolRounds(ctx, &working, estimate, true)
+							if err != nil {
+								return ctx, nil, err
+							}
 						}
 						// A failed summary leaves deterministic changes and the original message prefix intact.
 					} else if summaryState != nil {
@@ -347,7 +353,7 @@ func (h *AgenticHandler) summaryPlan(sys, user *schema.AgenticMessage, messages 
 	return messagePlan{start: start, end: selectedEnd}, nil
 }
 
-func (h *AgenticHandler) reduceToolRounds(ctx context.Context, state *adk.TypedChatModelAgentState[*schema.AgenticMessage], current Estimate) (adk.TypedChatModelAgentState[*schema.AgenticMessage], Estimate, error) {
+func (h *AgenticHandler) reduceToolRounds(ctx context.Context, state *adk.TypedChatModelAgentState[*schema.AgenticMessage], current Estimate, includeRecent bool) (adk.TypedChatModelAgentState[*schema.AgenticMessage], Estimate, error) {
 	if h.persistReplace == nil {
 		return *state, current, nil
 	}
@@ -357,6 +363,9 @@ func (h *AgenticHandler) reduceToolRounds(ctx context.Context, state *adk.TypedC
 	for current.TotalBytes > h.limits.Target {
 		prefix := h.requiredCount(working.Messages)
 		suffixStart := h.suffixStart(working.Messages, prefix)
+		if includeRecent {
+			suffixStart = len(working.Messages)
+		}
 		var candidate *ToolRound
 		for _, round := range findToolRounds(working.Messages) {
 			if !round.Complete || round.Start < prefix || round.End > suffixStart || protected(working.Messages[round.Start:round.End]) || h.roundHasKeptTool(round) {

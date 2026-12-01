@@ -135,6 +135,10 @@ After sending a file, ask Kagari to archive it, add it as a new version of an ex
 
 Summaries support UTF-8 text and `.docx` bodies. Poppler's `pdftotext` enables sampling the first three PDF pages, and `multimodal_model` enables PNG, JPEG, and WebP summaries. Include a short description when archiving a file whose content Kagari cannot read. See the [archive plan](docs/DOCUMENT-ARCHIVE-PLAN.md) for version behavior.
 
+### 后台分工 / Subagents
+
+主对话可把较重的工作交给一个后台任务。默认关闭沙箱。文本分工、Task 工作区和文本附件收发无需安装 BoxLite 或 Docker。配置多模态模型后还可派发读图作业。启用沙箱后，上游一导出指定文件，下游就能在各自的 Box 中处理同一版本。父执行器可以先发回已核验的文件，再等其他分支完成。任务进行时可以继续提问，也可以要求先看已经核验的部分。自定义角色的示例见 [config.example.yaml](config.example.yaml)，作业字段、配额和验证命令见 [subagent 实施规格](docs/V2-SUBAGENT-PLAN.md)。
+
 ### 2. 启动服务 / Start the service
 
 启动所选渠道后，在已绑定账号的私聊中直接发送任务或偏好：
@@ -245,9 +249,9 @@ V2 的 Task 状态、阶段成果、已用执行时间与时长上限、记忆�
 
 V2 Task states, stage results, elapsed execution times and time limits, memories, and receipts are saved in the SQLite file at `storage.path`. When a worker claims a Task Run, it subtracts the Task's elapsed execution time from its time limit to find the time available for that Run. This calculated value is not stored separately. Restarting the service requeues interrupted background stages without resetting elapsed time. An interrupted conversation keeps committed actions and reports the interruption; the owner must repeat uncommitted requests, avoiding duplicate task creation. Interrupted sends are marked uncertain. V1 tables are not migrated into personal Tasks. The current V2 schema is incompatible with older V2 personal databases; start with a new `storage.path`. Kagari does not migrate or delete the old database automatically.
 
-Task 执行器可以读取网页，也可以用 `ls`、`read_file`、`write_file`、`edit_file` 读写当前 Task 工作区内的 UTF-8 文本文件，每个文件最多 1 MiB。执行器还可用 `read_attachment` 读取选定材料、用 `write_attachment` 保存独立文本附件；不能任意写入本地路径或执行命令。浏览器工具用于读取、搜索和页面导航；提示词禁止发布、删除、购买或提交个人数据，但网站操作本身不受通用只读沙箱保护。
+Task 执行器可以读取网页，也可以用 `ls`、`read_file`、`write_file`、`edit_file` 读写当前 Task 工作区内的 UTF-8 文本文件，每个文件最多 1 MiB。执行器还可用 `read_attachment` 读取选定材料、用 `write_attachment` 保存独立文本附件。启用 `sandbox` 后，后台 Task 可以在私有 Box 中运行命令、处理二进制附件，并按本次授权写回事实目录。[环境准备和验收](docs/V2-SANDBOX-SPEC.md)。浏览器工具用于读取、搜索和页面导航；提示词禁止发布、删除、购买或提交个人数据，但网站操作本身不受通用只读沙箱保护。
 
-The Task executor can read web pages and use `ls`, `read_file`, `write_file`, and `edit_file` to read and write UTF-8 text files in the current Task's workspace, up to 1 MiB per file. It can also use `read_attachment` for selected materials and `write_attachment` to save independent text attachments. It cannot write arbitrary local paths or execute commands. Browser tools are intended for reading, search, and navigation. Prompts prohibit publishing, deleting, purchasing, and submitting personal data, but website actions are not protected by a general read-only sandbox.
+The Task executor can read web pages and use `ls`, `read_file`, `write_file`, and `edit_file` to read and write UTF-8 text files in the current Task's workspace, up to 1 MiB per file. It can also use `read_attachment` for selected materials and `write_attachment` to save independent text attachments. The sandbox is off by default. Text subagents, workspace tools, and text attachment delivery work without BoxLite or Docker. With `sandbox.enabled`, background Tasks can run commands in private Boxes, process binary attachments, and apply authorized changes to the configured fact directory. See the [sandbox specification and setup](docs/V2-SANDBOX-SPEC.md). Browser tools are intended for reading, search, and navigation. Prompts prohibit publishing, deleting, purchasing, and submitting personal data, but website actions are not protected by a general read-only sandbox.
 
 每个 Task 的文件保存在 `<storage.path>.workspaces/<store_id>/tasks/<task_id>/`。继续任务或重启服务后，执行器仍使用这个目录。`edit_file` 要求待替换文本在文件中恰好出现一次。文件写入成功后就会保留，即使阶段随后失败或取消，也不会撤销修改。Run 的 `files` 列出本次成功写入或修改的文件相对路径；这些路径指向当前文件，不保存历史版本，也不表示文件已作为附件发送。选定文本成果需通过 `write_attachment` 保存，再由主 Agent 选择附件 ID 发送；工作目录文件不会自动转为附件。备份时需同时保留数据库、工作区、附件和凭证。
 
@@ -319,6 +323,8 @@ Remove `weekly`, `max_attempts`, `reader.cache_ttl`, and `telegram.target_chat_i
 
 ## 日志与隐私 / Logs and privacy
 
+数据库首次启用沙箱后，该服务的文件日志和完整 Trace 只保留运行元数据。后续关掉沙箱，这项约束继续生效。任务交付所需的正文仍由业务存储保存。下述完整调用日志适用于从未启用沙箱的数据库。
+
 V2 `make run` 在 stderr 显示阶段、关联 ID、耗时和结果摘要；应用将完整调用记录保存为 JSONL。默认 `data/kagari-context.db` 对应 `data/kagari-context.logs/`，按约 50 MiB 轮转，保留最近 7 天且总量不超过 1 GiB，先触发的限制生效。`logging` 配置可修改这些值；V2 的 `log_level` 只调整终端阈值，文件始终保留 info 及以上记录。
 
 V2 writes concise progress to stderr and full application call records to JSONL files. For `data/kagari-context.db`, the default directory is `data/kagari-context.logs/`. Files rotate around 50 MiB and expire after 7 days or when total storage reaches 1 GiB, whichever comes first. Configure these values under `logging`; V2 `log_level` controls the terminal threshold while files retain info and above.
@@ -339,7 +345,7 @@ SQLite stores owner messages, Task goals and results, personal memories, and del
 
 文件日志默认保留聊天正文、模型上下文与响应、工具定义、参数和结果。已配置的模型密钥、Telegram token 和明确的凭证字段会被屏蔽；普通正文中未知的秘密仍可能保留。日志目录权限为 0700、文件为 0600；请使用专用日志目录。
 
-File logs retain message bodies, model context and responses, tool definitions, arguments, and results. Configured model and Telegram credentials and explicit credential fields are redacted; unknown secrets in ordinary prose may remain. Log directories use mode 0700 and files 0600. Use a dedicated log directory.
+After a store first enables the sandbox, its service logs and full trace exports retain operational metadata only. For stores that have always had the sandbox disabled, file logs retain message bodies, model context and responses, tool definitions, arguments, and results. Configured model and Telegram credentials and explicit credential fields are redacted; unknown secrets in ordinary prose may remain. Log directories use mode 0700 and files 0600. Use a dedicated log directory.
 
 本地测试和构建不能代替真实外部联调。模型 endpoint、X 页面和 Telegram bot 需要在目标部署环境分别验证。
 

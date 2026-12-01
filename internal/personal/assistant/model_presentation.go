@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"kagari/internal/modelprovider"
 	"kagari/internal/personal"
 )
 
@@ -27,6 +28,9 @@ An inventory or status question asks for the current state, not an invitation to
 Use plain text without bold, headings or Markdown links. Preserve only the exact URLs already in the draft, grouped together with one source heading; write each source URL on its own line. Protect literal code, regular expressions and Markdown examples inside code spans or fences so the subsequent Markdown-to-text conversion retains their characters. Return only a JSON object with two fields in this order: {"omitted_text": string, "text": string}. First place the internal process commentary, repeated statements and generic courtesy offers you removed into omitted_text, copying those portions from the draft (empty if there are none). Then write the concise owner-facing reply in text. Content assigned to omitted_text must not reappear or be paraphrased in text. omitted_text is discarded and never sent to the owner.`
 
 func (a *MainAgent) PresentReply(ctx context.Context, event personal.Event, draft string) (string, error) {
+	if event.Kind == personal.EventUser {
+		ctx = modelprovider.WithForeground(ctx)
+	}
 	if a == nil || a.Model == nil {
 		return "", errors.New("personal reply presenter is not configured")
 	}

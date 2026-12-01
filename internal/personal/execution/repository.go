@@ -17,3 +17,9 @@ type Repository interface {
 	SaveSource(context.Context, int64, string, domain.Source) (domain.SourceRef, error)
 	Task(context.Context, int64) (*personal.Task, error)
 }
+
+// SandboxRepository can discard an export if its run is revoked while the bytes are being saved.
+type SandboxRepository interface {
+	Repository
+	DeleteAttachment(context.Context, string) error
+}

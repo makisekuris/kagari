@@ -57,13 +57,18 @@ func inspectTrace(ctx context.Context, cfg config.Config, args []string, out io.
 	if err != nil {
 		return err
 	}
+	defer s.Close()
+	sticky, err := s.MetadataTrace(ctx)
+	if err != nil {
+		return err
+	}
+	metadataOnly := sticky || cfg.Sandbox.Enabled
 	state, err := s.Diagnostic(ctx, *eventID, *taskID)
-	_ = s.Close()
 	if err != nil {
 		return err
 	}
 	ids := traceIDs(state)
-	if !*full {
+	if !*full || metadataOnly {
 		for i := range state.Events {
 			state.Events[i].Text = ""
 		}
@@ -76,6 +81,10 @@ func inspectTrace(ctx context.Context, cfg config.Config, args []string, out io.
 		for i := range state.Runs {
 			state.Runs[i].Input = ""
 			state.Runs[i].Result = ""
+			if metadataOnly {
+				state.Runs[i].Error = ""
+				state.Runs[i].ContextManifest = ""
+			}
 		}
 		for i := range state.Deliveries {
 			state.Deliveries[i].Text = ""
@@ -90,6 +99,9 @@ func inspectTrace(ctx context.Context, cfg config.Config, args []string, out io.
 	stateValue, err := logging.Sanitize(state, configuredSecrets(cfg))
 	if err != nil {
 		return err
+	}
+	if metadataOnly {
+		stateValue = traceMetadata(stateValue)
 	}
 	header, err := json.Marshal(map[string]any{"state": stateValue, "state_read_at": time.Now().UTC()})
 	if err != nil {
@@ -142,7 +154,7 @@ func inspectTrace(ctx context.Context, cfg config.Config, args []string, out io.
 						relatedCount++
 					}
 					trackTraceCall(record, openCalls)
-					if !*full {
+					if !*full || metadataOnly {
 						delete(record, "payload")
 						delete(record, "text")
 						delete(record, "arguments")
@@ -249,4 +261,32 @@ func trackTraceCall(record map[string]any, open map[string]bool) {
 	if strings.HasSuffix(msg, ".finished") || strings.HasSuffix(msg, ".failed") {
 		delete(open, key)
 	}
+}
+
+// Only operational state is part of a sandbox trace. Attachments, manifests,
+// errors and summaries can contain the same bytes as guest output.
+func traceMetadata(state any) any {
+	fields := map[string]bool{"id": true, "task_id": true, "run_id": true, "event_id": true, "revision": true,
+		"status": true, "kind": true, "created_at": true, "updated_at": true, "elapsed_ms": true,
+		"budget_ms": true, "used_ms": true, "delivery_id": true, "attempts": true, "part": true}
+	snapshot := state.(map[string]any)
+	for k, group := range snapshot {
+		if k == "store_id" {
+			continue
+		}
+		items, ok := group.([]any)
+		if !ok {
+			delete(snapshot, k)
+			continue
+		}
+		for _, item := range items {
+			row := item.(map[string]any)
+			for key := range row {
+				if !fields[key] {
+					delete(row, key)
+				}
+			}
+		}
+	}
+	return snapshot
 }
