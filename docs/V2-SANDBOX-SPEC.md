@@ -457,6 +457,8 @@ ORDER BY rowid;
 
 显式启用时，`sandbox.image` 要求固定到 SHA-256 摘要。若 BoxLite 启动失败，服务报告具体错误。首次启用失败后再关闭沙箱，原库仍可记录完整 trace。已经成功启用过沙箱的库继续按原约定只记录元数据。[启动回归](../cmd/kagari/sandbox_test.go) · [trace 验证](../cmd/kagari/trace_test.go)
 
-无沙箱回归覆盖文本附件读写、任务工作区、文本作业分工和普通投递。用缺少新增表的 schema 6 数据库验证了只读查询、服务升级、恢复和既有投递项的回执。另在本地终端渠道的兼容性测试中，清空可执行程序搜索路径，使用回环模型测试端点，分别在省略与显式关闭两种配置下发送一份 26 字节的文本附件。两次收到的字节都与原文相同，各有一条已发送的附件回执，数据库旁均未创建 BoxLite 目录。[基础附件](../internal/personal/execution/attachment_tools_test.go) · [文本分工](../internal/personal/service/delegation_flow_test.go)
+无沙箱回归覆盖文本附件读写、任务工作区和普通投递。文本分工用例在 SQLite 保存前四份作业结果后，先验证服务仍能回答另一条提问，再请求预览。渠道收到前四份的核验结果时，第五份作业仍在运行。放行第五份后，服务发出完整结果。[基础附件](../internal/personal/execution/attachment_tools_test.go) · [文本分工](../internal/personal/service/delegation_flow_test.go)
+
+用缺少新增表的 schema 6 数据库验证了只读查询、服务升级、恢复和既有投递项的回执。另在本地终端渠道的兼容性测试中，清空可执行程序搜索路径，使用回环模型测试端点，分别在省略与显式关闭两种配置下发送一份 26 字节的文本附件。两次收到的字节都与原文相同，各有一条已发送的附件回执，数据库旁均未创建 BoxLite 目录。
 
 启用模式沿用第 10 节的 Apple Silicon 环境和已缓存镜像。重新执行了真实双 Box 隔离、强杀后清理、XLSX 处理，以及三个沙箱子作业的文件交接和提前投递。提前投递用例在初始建单时传 `file_delivery: {"files":[]}`，随后由第二条用户请求选择 B 的产物。模拟渠道在 C 仍运行时收到 B 的文件。第 15、16 节保留真实 Telegram 收件记录。[BoxLite 原型](../internal/sandbox/boxlite_test.go) · [强杀恢复](../internal/sandbox/recovery_test.go) · [工作簿](../internal/personal/execution/sandbox_workbook_test.go) · [提前投递](../internal/personal/service/sandbox_delegation_live_test.go)

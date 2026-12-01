@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"sync/atomic"
@@ -21,8 +20,7 @@ import (
 )
 
 type previewFlowRunner struct {
-	returned chan string
-	release  chan struct{}
+	release chan struct{}
 }
 
 func (r previewFlowRunner) Execute(ctx context.Context, in subagent.Invocation) (subagent.Outcome, error) {
@@ -33,28 +31,43 @@ func (r previewFlowRunner) Execute(ctx context.Context, in subagent.Invocation) 
 			return subagent.Outcome{}, ctx.Err()
 		}
 	}
-	r.returned <- in.Job.Key
 	return subagent.Outcome{Body: "证据 " + in.Job.Key, Summary: "完成 " + in.Job.Key}, nil
 }
 
+type previewFlowStore struct {
+	*sqlite.Store
+	saved chan string
+}
+
+func (s previewFlowStore) SaveDelegationOutcome(ctx context.Context, run personal.Run, batchID string, job subagent.JobArchive) error {
+	if err := s.Store.SaveDelegationOutcome(ctx, run, batchID, job); err != nil {
+		return err
+	}
+	s.saved <- job.Job.Key
+	return nil
+}
+
 func TestDelegationPreviewBeforeFifthJobFinishes(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	const flowTimeout = 30 * time.Second
+	ctx, cancel := context.WithTimeout(t.Context(), flowTimeout)
 	defer cancel()
-	store := testkit.Store(t, filepath.Join(t.TempDir(), "flow.db"), time.Minute)
-	runner := previewFlowRunner{make(chan string, 5), make(chan struct{})}
+	store := testkit.Store(t, ":memory:", time.Minute)
+	saved := make(chan string, 5)
+	runner := previewFlowRunner{release: make(chan struct{})}
 	defs := []subagent.Definition{{Name: "general", Executor: "general", Model: "text", Output: "evidence"}}
 	manager, err := subagent.NewManager(subagent.ManagerConfig{Definitions: defs, Runner: runner})
 	if err != nil {
 		t.Fatal(err)
 	}
 	mainModel := previewConversationFixture(t, ctx, store)
-	main := assistant.MainAgent{Store: store, Model: mainModel.Model(t), MaxIterations: 6, Timeout: 10 * time.Second, Delegations: &assistant.Delegations{Definitions: defs, Store: store}}
+	main := assistant.MainAgent{Store: store, Model: mainModel.Model(t), MaxIterations: 6, Timeout: flowTimeout, Delegations: &assistant.Delegations{Definitions: defs, Store: store}}
 	stage := previewStageFixture(t)
 	engine := testkit.ReadingEngine(stage, nil)
-	engine.Config.Agent.Timeout = 15 * time.Second
+	engine.Config.Agent.Timeout = flowTimeout
 	engine.Config.Agent.MaxIterations = 12
-	d := &execution.Delegations{Store: store, Manager: manager}
+	d := &execution.Delegations{Store: previewFlowStore{Store: store, saved: saved}, Manager: manager}
 	r := testRuntime(store)
+	r.idleDelay = 0 // Use the service's normal scheduling and budget accounting interval.
 	r.Think = main.Think
 	execute := d.TaskExecutor(engine, t.TempDir())
 	r.Execute = func(ctx context.Context, run personal.Run, progress func(string) error) (personal.StageResult, error) {
@@ -71,24 +84,38 @@ func TestDelegationPreviewBeforeFifthJobFinishes(t *testing.T) {
 		sent <- c.Text
 		return channel.Receipt{Channel: "telegram", Account: "test-bot", Conversation: "test-owner", MessageID: fmt.Sprint(seq.Add(1))}, nil
 	}
-	done := make(chan error, 1)
-	go func() { done <- r.Run(ctx) }()
+	done := make(chan struct{})
+	var runErr error
+	go func() {
+		runErr = r.Run(ctx)
+		close(done)
+	}()
 	defer func() {
 		cancel()
-		if err := receive(t, done); err != nil {
-			t.Error(err)
+		receive(t, done)
+		if runErr != nil {
+			t.Error(runErr)
 		}
 	}()
 	add := func(id, text string) { testkit.AcceptInput(t, store, id, testkit.SourceInput(id, text)) }
+	next := func(events <-chan string, want string) string {
+		t.Helper()
+		select {
+		case value := <-events:
+			return value
+		case <-ctx.Done():
+			t.Fatalf("waiting for %q: %v", want, ctx.Err())
+		case <-done:
+			t.Fatalf("runtime stopped while waiting for %q: %v", want, runErr)
+		}
+		return ""
+	}
 	waitText := func(want string) {
 		t.Helper()
 		for {
-			got := receive(t, sent)
+			got := next(sent, want)
 			if got == "五项全部核验。" && want != "五项全部核验" {
-				runs, _ := store.Runs(ctx, 1, 10)
-				for _, run := range runs {
-					t.Fatalf("premature settlement: stage status=%s error=%s result=%s", run.Status, run.Error, personal.RunCard(run).Result)
-				}
+				t.Fatalf("received final result before %q", want)
 			}
 			if strings.Contains(got, want) {
 				return
@@ -97,8 +124,8 @@ func TestDelegationPreviewBeforeFifthJobFinishes(t *testing.T) {
 	}
 	add("1", "核对五个编号")
 	for range 4 {
-		if key := receive(t, runner.returned); key == "j5" {
-			t.Fatal("fifth job returned early")
+		if key := next(saved, "saved job outcome"); key == "j5" {
+			t.Fatal("fifth job finished before preview")
 		}
 	}
 	add("2", "浙江省会是哪里？")
@@ -112,7 +139,7 @@ func TestDelegationPreviewBeforeFifthJobFinishes(t *testing.T) {
 	close(runner.release)
 	waitText("五项全部核验")
 	final, err := store.Run(ctx, runs[0].ID)
-	if err != nil || final.Status != personal.RunCompleted {
+	if err != nil || final == nil || final.Status != personal.RunCompleted {
 		t.Fatalf("stage: %+v, %v", final, err)
 	}
 	var result personal.StageResult
